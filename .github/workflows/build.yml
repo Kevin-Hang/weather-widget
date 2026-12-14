@@ -44,11 +44,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package
+        id: package
         shell: pwsh
         run: |
+          $metadata = cargo +1.100.1-x86_64-pc-windows-gnu metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'weather-widget').version
+          if (!$version) { throw 'Missing package version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml v$version"
+          }
+          $name = "weather-widget-v$version-windows-x64"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-gnu/release/weather-widget.exe dist/weather-widget-windows-x64.exe
-          Get-Item dist/weather-widget-windows-x64.exe | Select-Object Name, Length
+          Copy-Item target/x86_64-pc-windows-gnu/release/weather-widget.exe "dist/$name.exe"
+          Get-Item "dist/$name.exe" | Select-Object Name, Length
+          "name=$name" >> $env:GITHUB_OUTPUT
 
       # 冒烟测试：区分「产物坏了」和「runner 跑不起 GUI」。
       # v1.1.0 的「启动即栈溢出（0xC00000FD）」是构建产物问题，编译期和打包期都发现不了，
@@ -59,7 +69,7 @@ jobs:
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'weather-smoke'
           New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
           $env:WEATHER_WIDGET_LOG = Join-Path $PWD 'startup.log'
-          $exe = Join-Path $PWD 'dist/weather-widget-windows-x64.exe'
+          $exe = Join-Path $PWD 'dist/${{ steps.package.outputs.name }}.exe'
           $rep = @()
           $rep += "rustc: $((rustc +1.100.1-x86_64-pc-windows-gnu --version) 2>&1)"
           $rep += "build linker: $env:BUILD_LINKER"
@@ -105,8 +115,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: weather-widget-windows-x64
-          path: dist/weather-widget-windows-x64.exe
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}.exe
           if-no-files-found: error
 
       # 仅在推送 v* 标签时创建 Release 并挂上 exe
@@ -114,5 +124,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/weather-widget-windows-x64.exe
+          files: dist/${{ steps.package.outputs.name }}.exe
+          fail_on_unmatched_files: true
           generate_release_notes: true
