@@ -22,15 +22,29 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
 
-      # 不要用 choco 装 MinGW。
-      # .cargo/config.toml 里 link-self-contained=yes 已经让 rustc 使用工具链自带的
-      # MinGW（lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained）。再往 PATH 里塞一份
-      # choco 的 mingw 会让链接器混用两套 CRT/目标文件，产出的 exe 启动即栈溢出
-      # （v1.1.0 发布版异常码 0xC00000FD，无进程、无托盘图标）。
-      # 本地只用 rustup 自带 MinGW 构建则完全正常。
+      # 不要用 choco 装 MinGW，也不要让 runner 预装的那份进 PATH。
+      # .cargo/config.toml 里 link-self-contained=yes 让 rustc 使用工具链自带的 MinGW
+      # （lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained）。若 PATH 里另有一份
+      # gcc（windows-latest 预装 Strawberry Perl / choco mingw），链接器会混用两套
+      # CRT/目标文件，产出的 exe 启动即栈溢出（v1.1.0 发布版异常码 0xC00000FD）。
+      # 本地无系统 gcc、只用工具链自带 MinGW 构建则完全正常。
 
       - name: Build
-        run: cargo build --release
+        shell: pwsh
+        run: |
+          # 精确剔除「目录里真的有 gcc.exe」的 PATH 项，不误伤其他工具
+          $before = ($env:PATH -split ';') | Where-Object { $_ }
+          $dropped = @()
+          $keep = @()
+          foreach ($d in $before) {
+            if (Test-Path (Join-Path $d 'gcc.exe')) { $dropped += $d } else { $keep += $d }
+          }
+          $env:PATH = $keep -join ';'
+          Write-Host "剔除含 gcc.exe 的 PATH 目录: $($dropped -join ' | ')"
+          if (Get-Command gcc -ErrorAction SilentlyContinue) {
+            throw "PATH 里仍有 gcc: $((Get-Command gcc).Source)"
+          }
+          cargo build --release
 
       - name: Package
         shell: pwsh
@@ -46,14 +60,17 @@ jobs:
         shell: pwsh
         run: |
           $exe = Join-Path $PWD 'dist/weather-widget-windows-x64.exe'
+          $rep = @()
+          $rep += "rustc: $((rustc --version) 2>&1)"
+          $rep += "gcc in PATH: $((Get-Command gcc -ErrorAction SilentlyContinue).Source)"
 
           # 1) 不需要窗口的最小路径：能跑通说明 exe 本身可加载、可执行
           $z = Join-Path $PWD 'z.txt'
           $p1 = Start-Process -FilePath $exe -ArgumentList '--dump-z', $z -PassThru -Wait
-          $zok = Test-Path $z
-          Write-Host "::notice::--dump-z 退出码=$($p1.ExitCode) 输出存在=$zok"
+          $rep += "--dump-z exit=$($p1.ExitCode) output_exists=$(Test-Path $z)"
           if ($p1.ExitCode -ne 0) {
-            Write-Host "::error::exe 在最小路径下就崩溃，退出码 0x{0:X8} —— 产物本身有问题" -f $p1.ExitCode
+            $rep += "RESULT=FAIL 最小路径崩溃"
+            $rep | Out-File -FilePath smoke-report.txt -Encoding utf8
             throw ("exe 最小路径崩溃，退出码 0x{0:X8}" -f $p1.ExitCode)
           }
 
@@ -61,16 +78,29 @@ jobs:
           $p = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 10
           if ($p.HasExited) {
-            $code = $p.ExitCode
-            Write-Host "::error::组件完整启动后退出，退出码 0x{0:X8}" -f $code
-            if ($code -ne 0) {
-              throw ("组件崩溃退出，退出码 0x{0:X8}" -f $code)
+            $rep += "full-start exit=$($p.ExitCode)"
+            if ($p.ExitCode -ne 0) {
+              $rep += "RESULT=FAIL 完整启动崩溃"
+              $rep | Out-File -FilePath smoke-report.txt -Encoding utf8
+              throw ("组件崩溃退出，退出码 0x{0:X8}" -f $p.ExitCode)
             }
-            Write-Host "::warning::组件以退出码 0 结束，runner 可能没有交互式桌面会话，跳过崩溃判定"
+            $rep += "RESULT=WARN 退出码 0，runner 可能没有交互式桌面会话"
           } else {
-            Write-Host "::notice::组件存活 10 秒，PID $($p.Id)"
+            $rep += "full-start alive pid=$($p.Id)"
+            $rep += "RESULT=OK"
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           }
+          $rep | Out-File -FilePath smoke-report.txt -Encoding utf8
+          Write-Host ($rep -join "`n")
+
+      # 诊断报告：冒烟测试失败时也能拿到，artifact 不受前序步骤失败影响
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-report
+          path: smoke-report.txt
+          if-no-files-found: warn
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
