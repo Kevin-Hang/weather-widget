@@ -7,13 +7,15 @@ mod gdiplus;
 mod json;
 mod net;
 mod render;
+mod sizing;
 mod theme;
 mod trayicon;
 mod weather;
 
 use ffi::*;
 use gdiplus::Gp;
-use render::{draw_widget, Canvas, BASE_H, BASE_W};
+use render::{draw_widget, Canvas};
+use sizing::{Corner, Drag};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -25,6 +27,7 @@ const WM_APP_TRAY: UINT = WM_APP + 2;
 const WM_APP_Z: UINT = WM_APP + 3;
 
 const IDT_SMOKE: usize = 6;
+const IDT_DRAG: usize = 7;
 const IDT_FETCH: usize = 2;
 const IDT_BG: usize = 3;
 const IDT_Z: usize = 4;
@@ -35,6 +38,7 @@ const IDM_CITY: usize = 1002;
 const IDM_UNIT: usize = 1003;
 const IDM_AUTOSTART: usize = 1004;
 const IDM_EXIT: usize = 1005;
+const IDM_ORIGINAL_SIZE: usize = 1006;
 
 const DLG_EDIT_ID: usize = 2001;
 
@@ -101,8 +105,8 @@ struct App {
     cfg: config::Config,
     x: i32,
     y: i32,
-    scale: f32,
-    dragging: Option<(i32, i32)>,
+    dpi: u32,
+    dragging: Option<Drag>,
     updated: String,
     smoke: bool,
     stale: bool,
@@ -249,10 +253,7 @@ unsafe fn now_label() -> String {
 }
 
 fn size_px(a: &App) -> (i32, i32) {
-    (
-        (BASE_W as f32 * a.scale).round() as i32,
-        (BASE_H as f32 * a.scale).round() as i32,
-    )
+    sizing::size(sizing::scale(a.dpi, a.cfg.zoom))
 }
 
 fn present_cached() -> bool {
@@ -268,7 +269,7 @@ fn redraw() {
             a.updated.clone()
         };
         (a.gp.clone(), a.canvas.clone(), a.frost.clone(), a.weather.clone(),
-         a.status.clone(), a.scale, label)
+         a.status.clone(), sizing::scale(a.dpi, a.cfg.zoom), label)
     });
     if let Some(c) = canvas {
         draw_widget(&gp, &c, weather.as_ref(), &status, scale, &label);
@@ -284,12 +285,37 @@ fn resample_bg() {
     with_app(|a| a.frost = Rc::new(frost));
 }
 
-fn rebuild_canvas() {
-    let (gp, (w, h)) = with_app(|a| (a.gp.clone(), size_px(a)));
-    if let Some(canvas) = Canvas::new(&gp, w, h) {
-        let old = with_app(|a| a.canvas.replace(Rc::new(canvas)));
-        drop(old);
+// 先创建新画布，失败时保留原尺寸。缩放过程中复用壁纸颜色网格。
+unsafe fn resize(hwnd: HWND, dpi: u32, zoom: i32, fixed: Option<(Corner, POINT)>) -> bool {
+    if dpi == 0 {
+        return false;
     }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let zoom = if GetMonitorInfoW(mon, &mut mi) != 0 {
+        sizing::fit_zoom(dpi, zoom, mi.rcWork)
+    } else {
+        zoom
+    };
+    let Some(gp) = with_app(|a| {
+        (a.dpi != dpi || a.cfg.zoom != zoom).then(|| a.gp.clone())
+    }) else { return false };
+    let scale = sizing::scale(dpi, zoom);
+    let (w, h) = sizing::size(scale);
+    let Some(canvas) = Canvas::new(&gp, w, h) else { return false };
+    let old = with_app(|a| {
+        a.dpi = dpi;
+        a.cfg.zoom = zoom;
+        if let Some((corner, anchor)) = fixed {
+            let pos = corner.origin(anchor, scale);
+            a.x = pos.x;
+            a.y = pos.y;
+        }
+        a.canvas.replace(Rc::new(canvas))
+    });
+    drop(old);
+    true
 }
 
 fn spawn_fetch() {
@@ -634,13 +660,16 @@ unsafe fn install_win_event_hook() {
 }
 
 /// 启动/改分辨率后：把窗口整个夹回所在显示器的工作区，避免一半在屏外
-unsafe fn clamp_to_screen() {
+unsafe fn clamp_to_screen(save_always: bool) {
     let (x, y, w, h) = geometry();
-    let pt = POINT { x: x + w / 2, y: y + h / 2 };
+    let pt = POINT { x: x.saturating_add(w / 2), y: y.saturating_add(h / 2) };
     let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
     if GetMonitorInfoW(mon, &mut mi) == 0 {
+        if save_always {
+            save_geometry();
+        }
         return;
     }
     let r = mi.rcWork;
@@ -648,17 +677,23 @@ unsafe fn clamp_to_screen() {
     let max_y = (r.bottom - h).max(r.top);
     let nx = x.clamp(r.left, max_x);
     let ny = y.clamp(r.top, max_y);
-    if nx != x || ny != y {
-        let cfg = with_app(|a| {
+    if nx != x || ny != y || save_always {
+        with_app(|a| {
             a.x = nx;
             a.y = ny;
-            a.cfg.x = nx;
-            a.cfg.y = ny;
-            a.cfg.has_pos = true;
-            a.cfg.clone()
         });
-        config::save(&cfg);
+        save_geometry();
     }
+}
+
+fn save_geometry() {
+    let cfg = with_app(|a| {
+        a.cfg.x = a.x;
+        a.cfg.y = a.y;
+        a.cfg.has_pos = true;
+        a.cfg.clone()
+    });
+    config::save(&cfg);
 }
 
 unsafe fn snap_to_edges(hwnd: HWND) {
@@ -688,6 +723,14 @@ unsafe fn snap_to_edges(hwnd: HWND) {
 unsafe fn handle_cmd(id: usize) {
     match id {
         IDM_REFRESH => spawn_fetch(),
+        IDM_ORIGINAL_SIZE => {
+            let (hwnd, dpi) = with_app(|a| (a.hwnd, a.dpi));
+            if resize(hwnd, dpi, 100, None) {
+                clamp_to_screen(true);
+                resample_bg();
+                redraw();
+            }
+        }
         IDM_CITY => open_city_dialog(),
         IDM_UNIT => {
             let cfg = with_app(|a| {
@@ -725,9 +768,11 @@ unsafe fn show_menu() {
     let t2 = w("切换城市…");
     let t3 = w("使用华氏度");
     let t4 = w("开机自动启动");
+    let original = w("恢复原始大小 (100%)");
     let t5 = w("退出");
     AppendMenuW(menu, MF_STRING, IDM_REFRESH, t1.as_ptr());
     AppendMenuW(menu, MF_STRING, IDM_CITY, t2.as_ptr());
+    AppendMenuW(menu, MF_STRING, IDM_ORIGINAL_SIZE, original.as_ptr());
     AppendMenuW(
         menu,
         MF_STRING | if fahrenheit { MF_CHECKED } else { MF_UNCHECKED },
@@ -967,6 +1012,82 @@ unsafe fn open_city_dialog() {
     }
 }
 
+// 无边框分层窗口的客户区原点就是窗口原点。捕获后坐标可能为负。
+fn mouse_point(lparam: LPARAM) -> POINT {
+    POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 }
+}
+
+fn screen_point(a: &App, p: POINT) -> POINT {
+    POINT { x: a.x + p.x, y: a.y + p.y }
+}
+
+unsafe fn primary_button_down() -> bool {
+    let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    GetAsyncKeyState(button) < 0
+}
+
+unsafe fn begin_drag(hwnd: HWND, offset: POINT, double_click: bool) {
+    let drag = with_app(|a| {
+        let scale = sizing::scale(a.dpi, a.cfg.zoom);
+        if let Some(corner) = Corner::hit(offset, scale) {
+            let anchor = corner.opposite(POINT { x: a.x, y: a.y }, scale);
+            Some(Drag::Resize {
+                corner, start: screen_point(a, offset), anchor, zoom: a.cfg.zoom, dpi: a.dpi,
+            })
+        } else if double_click {
+            None
+        } else {
+            Some(Drag::Move { offset })
+        }
+    });
+    if let Some(drag) = drag {
+        with_app(|a| a.dragging = Some(drag));
+        SetCapture(hwnd);
+        // 不激活的桌面窗口在光标离开时可能收不到鼠标消息，仅在实际按住期间补采样。
+        if primary_button_down() {
+            SetTimer(hwnd, IDT_DRAG, 16, std::ptr::null_mut());
+        }
+    } else {
+        spawn_fetch();
+    }
+}
+
+unsafe fn update_drag(hwnd: HWND, point: POINT) {
+    let (drag, now) = with_app(|a| (a.dragging, screen_point(a, point)));
+    match drag {
+        Some(Drag::Move { offset }) => {
+            with_app(|a| {
+                a.x = now.x - offset.x;
+                a.y = now.y - offset.y;
+            });
+            present_cached();
+        }
+        Some(Drag::Resize { corner, start, anchor, zoom, dpi }) => {
+            let requested = sizing::drag_zoom(corner, start, now, zoom, dpi);
+            let current_dpi = with_app(|a| a.dpi);
+            if resize(hwnd, current_dpi, requested, Some((corner, anchor))) {
+                redraw();
+            }
+        }
+        None => {}
+    }
+}
+
+unsafe fn finish_drag(hwnd: HWND, release: bool) {
+    // ReleaseCapture 会同步发送 WM_CAPTURECHANGED，先清空状态避免重复处理。
+    let Some(drag) = with_app(|a| a.dragging.take()) else { return };
+    KillTimer(hwnd, IDT_DRAG);
+    if release {
+        ReleaseCapture();
+    }
+    if matches!(drag, Drag::Move { .. }) {
+        snap_to_edges(hwnd);
+    }
+    clamp_to_screen(true);
+    resample_bg();
+    redraw();
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
@@ -985,43 +1106,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             }
             0
         }
-        WM_LBUTTONDOWN => {
+        WM_SETCURSOR => {
             let mut p = POINT::default();
-            GetCursorPos(&mut p);
-            with_app(|a| a.dragging = Some((p.x - a.x, p.y - a.y)));
-            SetCapture(hwnd);
+            if GetCursorPos(&mut p) != 0 {
+                let corner = with_app(|a| {
+                    let pos = POINT { x: p.x - a.x, y: p.y - a.y };
+                    Corner::hit(pos, sizing::scale(a.dpi, a.cfg.zoom))
+                });
+                if let Some(c) = corner {
+                    let id = if c.left == c.top { IDC_SIZENWSE } else { IDC_SIZENESW };
+                    SetCursor(LoadCursorW(NULL, id as LPCWSTR));
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            begin_drag(hwnd, mouse_point(lparam), msg == WM_LBUTTONDBLCLK);
             0
         }
         WM_MOUSEMOVE => {
-            if let Some((dx, dy)) = with_app(|a| a.dragging) {
-                let mut p = POINT::default();
-                GetCursorPos(&mut p);
-                with_app(|a| {
-                    a.x = p.x - dx;
-                    a.y = p.y - dy;
-                });
-                present_cached();
+            if wparam & MK_LBUTTON != 0 {
+                update_drag(hwnd, mouse_point(lparam));
+            } else {
+                finish_drag(hwnd, true);
             }
             0
         }
         WM_LBUTTONUP => {
-            if with_app(|a| a.dragging.take()).is_some() {
-                ReleaseCapture();
-                snap_to_edges(hwnd);
-                let cfg = with_app(|a| {
-                    a.cfg.x = a.x;
-                    a.cfg.y = a.y;
-                    a.cfg.has_pos = true;
-                    a.cfg.clone()
-                });
-                config::save(&cfg);
-                resample_bg();
-                redraw();
-            }
+            update_drag(hwnd, mouse_point(lparam));
+            finish_drag(hwnd, true);
             0
         }
-        WM_LBUTTONDBLCLK => {
-            spawn_fetch();
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            finish_drag(hwnd, msg == WM_CANCELMODE);
             0
         }
         WM_RBUTTONUP => {
@@ -1041,6 +1159,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         }
         WM_TIMER => {
             match wparam {
+                IDT_DRAG if with_app(|a| a.dragging.is_some()) => {
+                    if !primary_button_down() {
+                        finish_drag(hwnd, true);
+                    } else {
+                        let mut p = POINT::default();
+                        if GetCursorPos(&mut p) != 0 {
+                            let (x, y, w, h) = geometry();
+                            let point = POINT { x: p.x - x, y: p.y - y };
+                            if !(0..w).contains(&point.x) || !(0..h).contains(&point.y) {
+                                update_drag(hwnd, point);
+                            }
+                        }
+                    }
+                }
                 IDT_SMOKE if with_app(|a| a.smoke) => {
                     if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && present_cached() {
                         dbg("smoke: message loop ready");
@@ -1050,7 +1182,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     }
                     DestroyWindow(hwnd);
                 }
-                IDT_BG => {
+                IDT_BG if with_app(|a| a.dragging.is_none()) => {
                     resample_bg();
                     redraw();
                 }
@@ -1065,25 +1197,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DISPLAYCHANGE => {
-            clamp_to_screen();
+            let (dpi, zoom) = with_app(|a| (a.dpi, a.cfg.zoom));
+            resize(hwnd, dpi, zoom, None);
+            clamp_to_screen(false);
             resample_bg();
             redraw();
             0
         }
         WM_DPICHANGED => {
-            let dpi = GetDpiForWindow(hwnd);
-            if dpi > 0 {
-                let s = dpi as f32 / 96.0;
-                if with_app(|a| (s - a.scale).abs() > 0.01) {
-                    with_app(|a| a.scale = s);
-                    rebuild_canvas();
+            let dpi = (wparam & 0xffff) as u32;
+            let zoom = with_app(|a| a.cfg.zoom);
+            if resize(hwnd, dpi, zoom, None) {
+                if with_app(|a| a.dragging.is_none()) {
+                    clamp_to_screen(false);
                     resample_bg();
-                    redraw();
                 }
+                redraw();
             }
             0
         }
         WM_DESTROY => {
+            KillTimer(hwnd, IDT_DRAG);
             KillTimer(hwnd, IDT_SMOKE);
             KillTimer(hwnd, IDT_FETCH);
             KillTimer(hwnd, IDT_BG);
@@ -1163,12 +1297,10 @@ fn main() {
             autostart::sync_path();
         }
         let screen = GetDC(NULL);
-        let dpi = GetDeviceCaps(screen, LOGPIXELSX).max(96);
+        let dpi = GetDeviceCaps(screen, LOGPIXELSX).max(96) as u32;
         ReleaseDC(NULL, screen);
-        let scale = dpi as f32 / 96.0;
-
-        let wpx = (BASE_W as f32 * scale).round() as i32;
-        let hpx = (BASE_H as f32 * scale).round() as i32;
+        let scale = sizing::scale(dpi, cfg.zoom);
+        let (wpx, hpx) = sizing::size(scale);
         let (x, y) = if cfg.has_pos {
             (cfg.x, cfg.y)
         } else {
@@ -1195,7 +1327,7 @@ fn main() {
             cfg,
             x,
             y,
-            scale,
+            dpi,
             dragging: None,
             updated: String::new(),
             smoke,
@@ -1244,7 +1376,9 @@ fn main() {
             return;
         }
         with_app(|a| a.hwnd = hwnd);
-        clamp_to_screen();
+        let zoom = with_app(|a| a.cfg.zoom);
+        resize(hwnd, GetDpiForWindow(hwnd), zoom, None);
+        clamp_to_screen(false);
 
         SetTimer(hwnd, IDT_BG, 60_000, std::ptr::null_mut());
         SetTimer(hwnd, IDT_Z, 1_000, std::ptr::null_mut());

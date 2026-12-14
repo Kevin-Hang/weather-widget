@@ -1,5 +1,6 @@
 // 配置持久化：%APPDATA%\WeatherWidget\config.ini（纯文本 key=value）
 use crate::ffi::*;
+use crate::sizing::{DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
 use std::fs;
 
 #[derive(Clone)]
@@ -13,6 +14,7 @@ pub struct Config {
     pub x: i32,
     pub y: i32,
     pub has_pos: bool,
+    pub zoom: i32,
 }
 
 impl Default for Config {
@@ -27,6 +29,7 @@ impl Default for Config {
             x: 0,
             y: 0,
             has_pos: false,
+            zoom: DEFAULT_ZOOM,
         }
     }
 }
@@ -53,12 +56,11 @@ pub fn path() -> String {
 }
 
 pub fn load() -> Config {
+    parse(&fs::read_to_string(path()).unwrap_or_default())
+}
+
+fn parse(text: &str) -> Config {
     let mut c = Config::default();
-    let p = path();
-    let text = match fs::read_to_string(&p) {
-        Ok(t) => t,
-        Err(_) => return c,
-    };
     for line in text.lines() {
         let mut it = line.splitn(2, '=');
         let k = it.next().unwrap_or("").trim();
@@ -73,6 +75,7 @@ pub fn load() -> Config {
             "x" => c.x = v.parse().unwrap_or(0),
             "y" => c.y = v.parse().unwrap_or(0),
             "has_pos" => c.has_pos = v == "1",
+            "zoom" => c.zoom = v.parse().unwrap_or(DEFAULT_ZOOM).clamp(MIN_ZOOM, MAX_ZOOM),
             _ => {}
         }
     }
@@ -81,7 +84,7 @@ pub fn load() -> Config {
 
 pub fn save(c: &Config) {
     let text = format!(
-        "city={}\nlat={}\nlon={}\nhas_loc={}\nfahrenheit={}\ntopmost={}\nx={}\ny={}\nhas_pos={}\n",
+        "city={}\nlat={}\nlon={}\nhas_loc={}\nfahrenheit={}\ntopmost={}\nx={}\ny={}\nhas_pos={}\nzoom={}\n",
         c.city,
         c.lat,
         c.lon,
@@ -91,6 +94,21 @@ pub fn save(c: &Config) {
         c.x,
         c.y,
         if c.has_pos { 1 } else { 0 },
+        c.zoom,
     );
     let _ = fs::write(path(), text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_is_optional_and_bounded() {
+        assert_eq!(parse("city=苏州\nx=80").zoom, DEFAULT_ZOOM);
+        assert_eq!(parse("zoom=abc").zoom, DEFAULT_ZOOM);
+        assert_eq!(parse("zoom=-30").zoom, MIN_ZOOM);
+        assert_eq!(parse("zoom=202").zoom, MAX_ZOOM);
+        assert_eq!(parse("zoom=93").zoom, 93);
+    }
 }

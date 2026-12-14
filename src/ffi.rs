@@ -199,6 +199,9 @@ pub const WM_SETTINGCHANGE: UINT = 0x001A;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_KEYDOWN: UINT = 0x0100;
+pub const WM_SETCURSOR: UINT = 0x0020;
+pub const WM_CANCELMODE: UINT = 0x001F;
+pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const WM_MOUSEACTIVATE: UINT = 0x0021;
 pub const WM_DISPLAYCHANGE: UINT = 0x007E;
 pub const WM_MOUSEMOVE: UINT = 0x0200;
@@ -246,8 +249,14 @@ pub const NIF_ICON: UINT = 0x0000_0002;
 pub const NIF_TIP: UINT = 0x0000_0004;
 
 pub const IDI_APPLICATION: usize = 32512;
+pub const IDC_SIZENWSE: usize = 32642;
+pub const IDC_SIZENESW: usize = 32643;
 pub const IDC_ARROW: usize = 32512;
 
+pub const SM_SWAPBUTTON: INT = 23;
+pub const VK_LBUTTON: INT = 1;
+pub const VK_RBUTTON: INT = 2;
+pub const MK_LBUTTON: WPARAM = 1;
 pub const SM_CXSCREEN: INT = 0;
 pub const SM_CYSCREEN: INT = 1;
 pub const SM_CXSMICON: INT = 49;
@@ -313,6 +322,7 @@ extern "system" {
     pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub fn SetCapture(hWnd: HWND) -> HWND;
     pub fn ReleaseCapture() -> BOOL;
+    pub fn GetAsyncKeyState(vKey: INT) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
     pub fn TrackPopupMenu(
         hMenu: HMENU,
@@ -329,6 +339,7 @@ extern "system" {
     pub fn LoadIconW(hInstance: HINSTANCE, lpIconName: LPCWSTR) -> HICON;
     pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
     pub fn DestroyIcon(hIcon: HICON) -> BOOL;
+    pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: LPCWSTR) -> HCURSOR;
     pub fn GetSystemMetrics(nIndex: INT) -> INT;
     pub fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> HWND;

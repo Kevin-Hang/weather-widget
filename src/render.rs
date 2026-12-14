@@ -398,6 +398,15 @@ pub fn draw_widget(
     let pad = ctx.px(22.0);
     let right = ctx.px((BASE_W - 22) as f32);
 
+    // 右下角的两道短线提示可拖动，加载和离线时同样可用。
+    let grip = gp.pen(0x99FF_FFFF, ctx.px(1.5).max(1.0));
+    for length in [6.0, 12.0] {
+        let x = ctx.px((BASE_W - 15) as f32);
+        let y = ctx.px((BASE_H - 15) as f32);
+        unsafe { (gp.draw_line)(ctx.g, grip.raw, x - ctx.px(length), y, x, y - ctx.px(length)) };
+    }
+    free_pen(gp, grip);
+
     // 顶部：城市 + 更新时间
     let city = weather.map(|x| x.city.as_str()).unwrap_or("天气");
     let label_font = gp.font(families_for(now_label), ctx.px(13.0), false);
