@@ -39,24 +39,36 @@ jobs:
           Copy-Item target/x86_64-pc-windows-gnu/release/weather-widget.exe dist/weather-widget-windows-x64.exe
           Get-Item dist/weather-widget-windows-x64.exe | Select-Object Name, Length
 
-      # 冒烟测试：只拦「崩溃退出」，不拦「环境跑不起来」。
+      # 冒烟测试：区分「产物坏了」和「runner 跑不起 GUI」。
       # v1.1.0 的「启动即栈溢出（0xC00000FD）」是构建产物问题，编译期和打包期都发现不了，
       # 只有真正跑起来才暴露 —— 这一步能在发布前拦住它。
-      # 但 runner 若没有交互式桌面会话，组件会正常退出（退出码 0），那不是产物缺陷，只告警。
       - name: Smoke test
         shell: pwsh
         run: |
           $exe = Join-Path $PWD 'dist/weather-widget-windows-x64.exe'
+
+          # 1) 不需要窗口的最小路径：能跑通说明 exe 本身可加载、可执行
+          $z = Join-Path $PWD 'z.txt'
+          $p1 = Start-Process -FilePath $exe -ArgumentList '--dump-z', $z -PassThru -Wait
+          $zok = Test-Path $z
+          Write-Host "::notice::--dump-z 退出码=$($p1.ExitCode) 输出存在=$zok"
+          if ($p1.ExitCode -ne 0) {
+            Write-Host "::error::exe 在最小路径下就崩溃，退出码 0x{0:X8} —— 产物本身有问题" -f $p1.ExitCode
+            throw ("exe 最小路径崩溃，退出码 0x{0:X8}" -f $p1.ExitCode)
+          }
+
+          # 2) 完整启动（需要窗口/托盘）
           $p = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 10
           if ($p.HasExited) {
             $code = $p.ExitCode
+            Write-Host "::error::组件完整启动后退出，退出码 0x{0:X8}" -f $code
             if ($code -ne 0) {
               throw ("组件崩溃退出，退出码 0x{0:X8}" -f $code)
             }
-            Write-Host "::warning::组件启动后以退出码 0 结束，runner 可能没有交互式桌面会话，跳过崩溃判定"
+            Write-Host "::warning::组件以退出码 0 结束，runner 可能没有交互式桌面会话，跳过崩溃判定"
           } else {
-            Write-Host "组件存活 10 秒，PID $($p.Id)"
+            Write-Host "::notice::组件存活 10 秒，PID $($p.Id)"
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           }
 
