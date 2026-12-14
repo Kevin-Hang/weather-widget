@@ -32,18 +32,19 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          # 精确剔除「目录里真的有 gcc.exe」的 PATH 项，不误伤其他工具
-          $before = ($env:PATH -split ';') | Where-Object { $_ }
-          $dropped = @()
-          $keep = @()
-          foreach ($d in $before) {
-            if (Test-Path (Join-Path $d 'gcc.exe')) { $dropped += $d } else { $keep += $d }
+          # 把工具链自带的 MinGW 前置到 PATH，让链接器优先用这一套。
+          # windows-latest 预装 Strawberry Perl / choco 的 gcc，若 rustc 解析到那一份，
+          # 就会混用两套 CRT/目标文件，产出的 exe 启动即栈溢出（v1.1.0 异常码 0xC00000FD）。
+          $sysroot = rustc --print sysroot
+          $sc = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
+          Write-Host "self-contained 存在=$(Test-Path $sc)"
+          if (Test-Path $sc) {
+            Get-ChildItem $sc -Filter *.exe | ForEach-Object { Write-Host "  自带: $($_.Name)" }
+            $env:PATH = "$sc;$env:PATH"
           }
-          $env:PATH = $keep -join ';'
-          Write-Host "剔除含 gcc.exe 的 PATH 目录: $($dropped -join ' | ')"
-          if (Get-Command gcc -ErrorAction SilentlyContinue) {
-            throw "PATH 里仍有 gcc: $((Get-Command gcc).Source)"
-          }
+          Write-Host "gcc  -> $((Get-Command gcc -ErrorAction SilentlyContinue).Source)"
+          Write-Host "w64gcc-> $((Get-Command x86_64-w64-mingw32-gcc -ErrorAction SilentlyContinue).Source)"
+          Write-Host "ld   -> $((Get-Command ld -ErrorAction SilentlyContinue).Source)"
           cargo build --release
 
       - name: Package
@@ -62,7 +63,10 @@ jobs:
           $exe = Join-Path $PWD 'dist/weather-widget-windows-x64.exe'
           $rep = @()
           $rep += "rustc: $((rustc --version) 2>&1)"
-          $rep += "gcc in PATH: $((Get-Command gcc -ErrorAction SilentlyContinue).Source)"
+          $rep += "gcc: $((Get-Command gcc -ErrorAction SilentlyContinue).Source)"
+          $rep += "w64gcc: $((Get-Command x86_64-w64-mingw32-gcc -ErrorAction SilentlyContinue).Source)"
+          $rep += "ld: $((Get-Command ld -ErrorAction SilentlyContinue).Source)"
+          $rep += "exe size: $((Get-Item $exe).Length)"
 
           # 1) 不需要窗口的最小路径：能跑通说明 exe 本身可加载、可执行
           $z = Join-Path $PWD 'z.txt'
