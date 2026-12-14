@@ -19,7 +19,7 @@ Rust 写的轻量天气桌面小组件，样式参考 MSN 天气。Windows 专�
 
 ### 直接用
 
-把 `weather-widget.exe` 放到任意目录，双击运行。首次启动会按 IP 自动定位城市。
+从 [最新版发布页](https://github.com/Kevin-Hang/weather-widget/releases/latest) 下载文件名带版本号的 Windows x64 单文件程序，放到任意目录，双击运行。首次启动会按 IP 自动定位城市。
 
 - 不需要安装，没有配置文件也能跑（配置会自动生成在 `%APPDATA%\WeatherWidget\config.ini`）。
 - 不需要 .NET、VC++ 运行库或任何额外 DLL，只用系统自带的 `user32 / gdi32 / kernel32 / shell32 / advapi32 / winhttp`。
