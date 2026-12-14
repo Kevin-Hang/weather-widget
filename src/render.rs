@@ -151,17 +151,16 @@ impl Drop for Canvas {
     }
 }
 
-// 让底板随壁纸保留色调；亮天空要比暗山谷多压一点亮度。
+// 让更多真实壁纸透过底板，用少量模糊色保留玻璃质感。
+// 限制浅色壁纸对底板的提亮，避免叠加后冲淡白色文字。
 fn glass_color(bg: [f32; 3], u: f32, v: f32) -> [f32; 3] {
-    let peak = bg[0].max(bg[1]).max(bg[2]);
-    let weight = 0.50_f32.min(0.17 + 19.0 / peak.max(1.0));
-    let light = 10.0 * (1.0 - v) * (1.0 - u);
-    std::array::from_fn(|k| bg[k] * weight + [36.0, 21.0, 8.0][k] + light)
+    let light = 5.0 * (1.0 - v) * (1.0 - u);
+    std::array::from_fn(|k| bg[k] * 0.07 + [38.0, 20.0, 8.0][k] + light)
 }
 
 const TEXT: u32 = 0xFFFF_FFFF;
 const SUB: u32 = 0xFFEA_F2FF;
-const GLASS_ALPHA: f32 = 0.91;
+const GLASS_ALPHA: f32 = 0.70;
 
 struct Ctx<'a> {
     gp: &'a Gp,
