@@ -4,11 +4,13 @@ use crate::gdiplus::*;
 use crate::theme::{families_for, has_cjk, rel_lum, Theme};
 use crate::weather::{aqi_text, code_to_icon, code_to_text, temp_str, Icon, Weather};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 pub const BASE_W: i32 = 372;
 pub const BASE_H: i32 = 524;
 
 pub struct Canvas {
+    gp: Rc<Gp>,
     pub hdc: HDC,
     pub dib: HGDIOBJ,
     pub old: HGDIOBJ,
@@ -20,10 +22,10 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new(gp: &Gp, w: i32, h: i32) -> Option<Canvas> {
+    pub fn new(gp: &Rc<Gp>, w: i32, h: i32) -> Option<Canvas> {
         unsafe {
             let screen = GetDC(NULL);
-            let mut bmi = BITMAPINFO {
+            let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
                     biWidth: w,
@@ -46,7 +48,16 @@ impl Canvas {
                 return None;
             }
             let hdc = CreateCompatibleDC(NULL);
+            if hdc.is_null() {
+                DeleteObject(dib);
+                return None;
+            }
             let old = SelectObject(hdc, dib);
+            if old.is_null() {
+                DeleteDC(hdc);
+                DeleteObject(dib);
+                return None;
+            }
 
             let mut bitmap: *mut c_void = std::ptr::null_mut();
             let st = (gp.create_bitmap_from_scan0)(w, h, w * 4, PIXEL_FORMAT_32BPP_ARGB, bits as *mut u8, &mut bitmap);
@@ -70,7 +81,7 @@ impl Canvas {
             (gp.set_pixel_offset_mode)(graphics, PIXEL_OFFSET_HALF);
             (gp.set_compositing_quality)(graphics, COMPOSITING_QUALITY_HIGH);
 
-            Some(Canvas { hdc, dib, old, bits: bits as *mut u8, w, h, bitmap, graphics })
+            Some(Canvas { gp: gp.clone(), hdc, dib, old, bits: bits as *mut u8, w, h, bitmap, graphics })
         }
     }
 
@@ -78,8 +89,8 @@ impl Canvas {
         unsafe { (gp.graphics_clear)(self.graphics, 0) };
     }
 
-    /// 预乘 alpha 后推送到分层窗口
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32) {
+    /// 每次绘制后仅预乘一次，层级变化和拖动直接复用像素。
+    pub fn premultiply(&self) {
         unsafe {
             let n = (self.w * self.h) as usize;
             let p = self.bits;
@@ -93,6 +104,11 @@ impl Canvas {
                 *px.add(1) = ((*px.add(1) as u32 * al) / 255) as u8;
                 *px.add(2) = ((*px.add(2) as u32 * al) / 255) as u8;
             }
+        }
+    }
+
+    pub fn present(&self, hwnd: HWND, x: i32, y: i32) -> bool {
+        unsafe {
             let pt = POINT { x, y };
             let size = SIZE { cx: self.w, cy: self.h };
             let src = POINT { x: 0, y: 0 };
@@ -102,12 +118,14 @@ impl Canvas {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA,
             };
-            let ok = UpdateLayeredWindow(hwnd, NULL, &pt, &size, self.hdc, &src, 0, &blend, ULW_ALPHA);
-            let _ = ok;
+            UpdateLayeredWindow(hwnd, NULL, &pt, &size, self.hdc, &src, 0, &blend, ULW_ALPHA) != 0
         }
     }
+}
 
-    pub fn destroy(&self, gp: &Gp) {
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        let gp = &self.gp;
         unsafe {
             (gp.delete_graphics)(self.graphics);
             (gp.dispose_image)(self.bitmap);
@@ -463,13 +481,14 @@ pub fn draw_widget(
     ctx.text(&temp_str(cur.temp), ctx.px(124.0), ctx.px(34.0), 60.0, theme.text, ALIGN_NEAR, false, theme.display_family);
     ctx.text(code_to_text(cur.code), ctx.px(126.0), ctx.px(110.0), 16.0, theme.sub, ALIGN_NEAR, false, theme.body_family);
 
-    let hi = wx.days.first().map(|d| d.tmax).unwrap_or(cur.temp);
-    let lo = wx.days.first().map(|d| d.tmin).unwrap_or(cur.temp);
+    let forecast_temp = |t: Option<f64>| t.map(temp_str).unwrap_or_else(|| "--".into());
+    let hi = wx.days.first().and_then(|d| d.tmax);
+    let lo = wx.days.first().and_then(|d| d.tmin);
     let line = format!(
         "体感 {}   最高 {}   最低 {}",
         temp_str(cur.feels),
-        temp_str(hi),
-        temp_str(lo)
+        forecast_temp(hi),
+        forecast_temp(lo)
     );
     ctx.text(&line, pad, ctx.px(148.0), 14.0, theme.sub, ALIGN_NEAR, false, theme.body_family);
 
@@ -481,8 +500,10 @@ pub fn draw_widget(
     for (i, h) in wx.hours.iter().enumerate() {
         let cx = pad + col_w * (i as f32 + 0.5);
         ctx.text(&h.label, cx, ctx.px(188.0), 13.0, theme.sub, ALIGN_CENTER, false, theme.body_family);
-        ctx.icon(code_to_icon(h.code, h.is_day), cx, ctx.px(228.0), ctx.px(30.0));
-        ctx.text(&temp_str(h.temp), cx, ctx.px(250.0), 15.0, theme.text, ALIGN_CENTER, false, theme.body_family);
+        if let (Some(code), Some(day)) = (h.code, h.is_day) {
+            ctx.icon(code_to_icon(code, day), cx, ctx.px(228.0), ctx.px(30.0));
+        }
+        ctx.text(&forecast_temp(h.temp), cx, ctx.px(250.0), 15.0, theme.text, ALIGN_CENTER, false, theme.body_family);
     }
 
     ctx.divider(ctx.px(284.0));
@@ -491,9 +512,11 @@ pub fn draw_widget(
     for (i, d) in wx.days.iter().enumerate() {
         let y = ctx.px(296.0 + i as f32 * 36.0);
         ctx.text(&d.label, pad, y + ctx.px(5.0), 15.0, theme.text, ALIGN_NEAR, true, theme.body_family);
-        ctx.icon(code_to_icon(d.code, true), ctx.px(106.0), y + ctx.px(16.0), ctx.px(26.0));
-        ctx.text(&temp_str(d.tmin), ctx.px(276.0), y + ctx.px(5.0), 15.0, theme.sub, ALIGN_FAR, false, theme.body_family);
-        ctx.text(&temp_str(d.tmax), right, y + ctx.px(5.0), 15.0, theme.text, ALIGN_FAR, true, theme.body_family);
+        if let Some(code) = d.code {
+            ctx.icon(code_to_icon(code, true), ctx.px(106.0), y + ctx.px(16.0), ctx.px(26.0));
+        }
+        ctx.text(&forecast_temp(d.tmin), ctx.px(276.0), y + ctx.px(5.0), 15.0, theme.sub, ALIGN_FAR, false, theme.body_family);
+        ctx.text(&forecast_temp(d.tmax), right, y + ctx.px(5.0), 15.0, theme.text, ALIGN_FAR, true, theme.body_family);
     }
 
     ctx.divider(ctx.px(470.0));

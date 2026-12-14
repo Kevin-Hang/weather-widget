@@ -32,7 +32,7 @@ Rust 写的轻量天气桌面小组件，样式参考 MSN 天气。Windows 专�
 
 ```bash
 rustup toolchain install stable-x86_64-pc-windows-gnu
-cargo build --release
+cargo +stable-x86_64-pc-windows-gnu build --release --locked
 # 产物：target/x86_64-pc-windows-gnu/release/weather-widget.exe
 ```
 
@@ -60,7 +60,7 @@ cargo build --release
 
 ### 显示内容
 
-- 城市名 + 上次更新时间
+- 城市名 + 最后一次成功获取天气的本地时间，刷新失败时保留原时间并提示
 - 当前天气图标、当前温度、天气现象文字
 - 体感温度、今日最高 / 最低
 - 未来 6 小时逐小时预报
@@ -77,15 +77,9 @@ cargo build --release
 
 ### 桌面层定位
 
-小组件要「在桌面之上、在所有应用窗口之下」，做法是 `desktop_anchor()`：
+程序枚举可见窗口，过滤已最小化、被 DWM 隐藏及不与组件相交的窗口。桌面露出时组件临时置顶，有应用遮挡时会降到遮挡应用下方。连续三次检测一致才切换，以减少 Win+D 动画期间的闪烁。
 
-1. `EnumWindows` 收集所有可见窗口（排除自身）。
-2. **从 Z 序最底端向上**遍历，找出「连续的一整块桌面类窗口」（`Progman` / `WorkerW` / `LockScreenBackstopFrame` / `ThumbnailDeviceHelperWnd` 等）中最高的那一个。
-3. 遇到第一个非桌面类窗口就停，把小组件 `SetWindowPos` 插在锚点正上方。
-
-这样必然盖过壁纸和图标，也必然低于任何应用窗口。`WM_WINDOWPOSCHANGING` 里用同一套逻辑拦截任何把组件提到应用窗口之上的请求；另有 2 秒定时器重申层级。
-
-> 踩过的坑：不能直接取「Z 序最高的桌面类窗口」—— Shell 的背板类窗口本身可能排在应用窗口之上，插到它上面就等于插到了应用窗口上面。也不能用 `HWND_BOTTOM`，那样会被压到壁纸层以下直接消失。
+层级恢复和拖动复用已预乘的画布。天气、壁纸、DPI 等内容变化时才重新排版绘制。
 
 ### 自适应配色与字体
 
@@ -112,7 +106,7 @@ cargo build --release
 | 天气（实时 / 逐小时 / 逐日） | `api.open-meteo.com/v1/forecast` |
 | 空气质量 | `air-quality-api.open-meteo.com/v1/air-quality` |
 | 城市地理编码 | `geocoding-api.open-meteo.com/v1/search`（`language=zh`） |
-| IP 自动定位 | `ip-api.com/json` |
+| IP 自动定位 | `https://ipwho.is/` |
 
 网络层是手写的 WinHTTP 封装，JSON 是自写解析器 —— 整个工程 `Cargo.toml` 里没有任何依赖。
 
@@ -121,9 +115,9 @@ cargo build --release
 | 定时器 | 周期 | 作用 |
 | --- | --- | --- |
 | 天气更新 | 20 分钟 | 拉取天气；失败后改为 2 分钟重试 |
-| 背景重采样 | 60 秒 | 重新读壁纸、重算配色、重申桌面层 |
-| 层级重申 | 2 秒 | 重新贴回桌面锚点 |
-| 时间标签 | 30 秒 | 刷新「更新 HH:MM」 |
+| 背景重采样 | 60 秒 | 重新读壁纸、重算配色 |
+| 层级检查 | 50 毫秒 | 检查遮挡并按需调整层级，复用缓存画布 |
+| 窗口自检 | 1 秒 | 还原意外隐藏或最小化的窗口 |
 
 ---
 
@@ -163,15 +157,19 @@ src/
   config.rs     配置读写
 ```
 
-约 3900 行 Rust，无 unsafe 之外的任何抽象层 —— 全部是直接对 Win32/GDI+ 的 FFI 调用。
+窗口状态由 UI 线程持有，后台请求通过 Rust 通道返回结果。
 
 ---
+
+## 持续集成
+
+推送到 main 或手动触发 Actions 时，使用完整的 Rust 1.100.1 GNU 工具链运行测试和构建。CI 检查窗口枚举输出，并在隔离配置下运行窗口 10 秒，确认消息循环和分层画布可用。仅 v 开头的标签触发发布。
 
 ## 调试
 
 | 方式 | 用途 |
 | --- | --- |
-| `WEATHER_WIDGET_LOG=路径 weather-widget.exe` | 输出运行日志（桌面锚点、壁纸采样、天气结果等） |
+| `WEATHER_WIDGET_LOG=路径 weather-widget.exe` | 输出运行日志（窗口层级、壁纸采样、网络错误等） |
 | `weather-widget.exe --dump-icons <目录> [尺寸]` | 导出全部 10 种托盘图标为 BMP（默认 128px） |
 | `weather-widget.exe --autostart 1\|0` | 命令行开关开机自启，不启动界面 |
 

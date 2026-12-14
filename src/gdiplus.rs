@@ -52,11 +52,11 @@ pub const LINE_CAP_ROUND: i32 = 2;
 
 macro_rules! fnptr {
     ($name:ident, ($($arg:ty),*) -> $ret:ty) => {
-        pub type $name = unsafe extern "C" fn($($arg),*) -> $ret;
+        pub type $name = unsafe extern "system" fn($($arg),*) -> $ret;
     };
 }
 
-fnptr!(FStartup, (*mut usize, *const GdiplusStartupInput, *mut GdiplusStartupOutput) -> GpStatus);
+type FStartup = unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut GdiplusStartupOutput) -> GpStatus;
 fnptr!(FShutdown, (usize) -> ());
 fnptr!(FCreateBitmapFromScan0, (i32, i32, i32, i32, *mut u8, *mut *mut c_void) -> GpStatus);
 fnptr!(FGetImageGraphicsContext, (*mut c_void, *mut *mut c_void) -> GpStatus);
@@ -78,6 +78,7 @@ fnptr!(FGfxDrawPath, (*mut c_void, *mut c_void, *mut c_void) -> GpStatus);
 fnptr!(FGfxShape, (*mut c_void, *mut c_void, REAL, REAL, REAL, REAL) -> GpStatus);
 fnptr!(FGfxLine, (*mut c_void, *mut c_void, REAL, REAL, REAL, REAL) -> GpStatus);
 fnptr!(FCreatePen1, (ARGB, REAL, i32, *mut *mut c_void) -> GpStatus);
+fnptr!(FSetPenLineCap, (*mut c_void, i32, i32, i32) -> GpStatus);
 fnptr!(FSetPenWidth, (*mut c_void, REAL) -> GpStatus);
 fnptr!(FDeletePen, (*mut c_void) -> GpStatus);
 fnptr!(FCreateFontFamily, (*const u16, *mut c_void, *mut *mut c_void) -> GpStatus);
@@ -95,7 +96,6 @@ fnptr!(FDrawImageRectI, (*mut c_void, *mut c_void, i32, i32, i32, i32) -> GpStat
 
 pub struct Gp {
     token: usize,
-    pub startup: FStartup,
     pub shutdown: FShutdown,
     pub create_bitmap_from_scan0: FCreateBitmapFromScan0,
     pub get_image_graphics_context: FGetImageGraphicsContext,
@@ -128,7 +128,7 @@ pub struct Gp {
     pub create_pen: FCreatePen1,
     pub set_pen_width: FSetPenWidth,
     pub delete_pen: FDeletePen,
-    pub set_pen_line_cap: Option<FSetInt>,
+    pub set_pen_line_cap: Option<FSetPenLineCap>,
     pub create_font_family: FCreateFontFamily,
     pub delete_font_family: FDeleteFontFamily,
     pub create_font: FCreateFont,
@@ -193,7 +193,6 @@ impl Gp {
             }
             Some(Gp {
                 token,
-                startup,
                 shutdown: req(m, "GdiplusShutdown")?,
                 create_bitmap_from_scan0: req(m, "GdipCreateBitmapFromScan0")?,
                 get_image_graphics_context: req(m, "GdipGetImageGraphicsContext")?,
@@ -226,7 +225,7 @@ impl Gp {
                 create_pen: req(m, "GdipCreatePen1")?,
                 set_pen_width: req(m, "GdipSetPenWidth")?,
                 delete_pen: req(m, "GdipDeletePen")?,
-                set_pen_line_cap: sym(m, "GdipSetPenLineCap"),
+                set_pen_line_cap: sym(m, "GdipSetPenLineCap197819"),
                 create_font_family: req(m, "GdipCreateFontFamilyFromName")?,
                 delete_font_family: req(m, "GdipDeleteFontFamily")?,
                 create_font: req(m, "GdipCreateFont")?,
@@ -257,7 +256,7 @@ impl Gp {
         let mut p: *mut c_void = std::ptr::null_mut();
         unsafe { (self.create_pen)(argb, width, UNIT_PIXEL, &mut p) };
         if let Some(f) = self.set_pen_line_cap {
-            unsafe { f(p, LINE_CAP_ROUND) };
+            unsafe { f(p, LINE_CAP_ROUND, LINE_CAP_ROUND, 0) };
         }
         Pen { raw: p }
     }
@@ -269,13 +268,13 @@ impl Gp {
         Brush { raw: p }
     }
 
-    pub fn path(&self) -> Path {
+    pub fn path(&self) -> Path<'_> {
         let mut p: *mut c_void = std::ptr::null_mut();
         unsafe { (self.create_path)(FILL_MODE_WINDING, &mut p) };
         Path { raw: p, gp: self }
     }
 
-    pub fn font(&self, families: &[&str], size: REAL, bold: bool) -> Font {
+    pub fn font(&self, families: &[&str], size: REAL, bold: bool) -> Font<'_> {
         for fam in families {
             let w: Vec<u16> = fam.encode_utf16().chain(std::iter::once(0)).collect();
             let mut f: *mut c_void = std::ptr::null_mut();
@@ -299,7 +298,7 @@ impl Gp {
         Font { raw: font, family: f, gp: self }
     }
 
-    pub fn format(&self, align: i32, line_align: i32) -> StringFormat {
+    pub fn format(&self, align: i32, line_align: i32) -> StringFormat<'_> {
         let mut p: *mut c_void = std::ptr::null_mut();
         unsafe {
             (self.create_string_format)(0, 0, &mut p);

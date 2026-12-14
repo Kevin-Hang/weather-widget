@@ -36,7 +36,7 @@ impl G {
         free_pen(unsafe { &*self.gp }, p);
     }
 
-    fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+    fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> Path<'_> {
         let gp = unsafe { &*self.gp };
         let p = gp.path();
         p.start();

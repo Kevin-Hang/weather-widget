@@ -14,7 +14,9 @@ mod weather;
 use ffi::*;
 use gdiplus::Gp;
 use render::{draw_widget, Canvas, BASE_H, BASE_W};
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc;
 use theme::{build_theme, sample, BgStats, Theme};
 use weather::{code_to_icon, Icon, Weather};
 
@@ -23,7 +25,6 @@ const WM_APP_TRAY: UINT = WM_APP + 2;
 const WM_APP_Z: UINT = WM_APP + 3;
 
 const IDT_SMOKE: usize = 6;
-const IDT_CLOCK: usize = 1;
 const IDT_FETCH: usize = 2;
 const IDT_BG: usize = 3;
 const IDT_Z: usize = 4;
@@ -37,19 +38,63 @@ const IDM_EXIT: usize = 1005;
 
 const DLG_EDIT_ID: usize = 2001;
 
-struct FetchResult {
-    weather: Option<Weather>,
-    error: Option<String>,
-    city: String,
-    lat: f64,
-    lon: f64,
-    has_loc: bool,
+// 最多运行一个请求。设置变化时合并为最新意图，保留正在查询的城市。
+#[derive(Default)]
+struct Requests {
+    active: bool,
+    queued: bool,
+    city: Option<String>,
+}
+
+impl Requests {
+    fn begin(&mut self, city: Option<String>, changed: bool) -> bool {
+        if city.is_some() {
+            self.city = city;
+        }
+        if self.active {
+            self.queued |= changed;
+            return false;
+        }
+        self.active = true;
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.active = false;
+        if std::mem::take(&mut self.queued) {
+            return false;
+        }
+        self.city = None;
+        true
+    }
+}
+
+type FetchResult = Result<Weather, String>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_city_survives_unit_change_and_old_result_is_discarded() {
+        let mut req = Requests::default();
+        assert!(req.begin(None, false));
+        assert!(!req.begin(Some("苏州".into()), true));
+        assert!(!req.begin(Some("上海".into()), true));
+        assert!(!req.begin(None, true));
+        assert!(!req.finish());
+        assert!(req.begin(None, false));
+        assert_eq!(req.city.as_deref(), Some("上海"));
+        assert!(!req.begin(None, false));
+        assert!(req.finish());
+        assert!(req.city.is_none());
+    }
 }
 
 struct App {
-    gp: Arc<Gp>,
+    gp: Rc<Gp>,
     hwnd: HWND,
-    canvas: Option<Canvas>,
+    canvas: Option<Rc<Canvas>>,
     theme: Theme,
     stats: BgStats,
     weather: Option<Weather>,
@@ -59,22 +104,27 @@ struct App {
     y: i32,
     scale: f32,
     dragging: Option<(i32, i32)>,
-    fetching: bool,
+    updated: String,
+    smoke: bool,
+    stale: bool,
+    requests: Requests,
+    tx: mpsc::Sender<FetchResult>,
+    rx: mpsc::Receiver<FetchResult>,
 }
 
-static mut APP: *mut App = std::ptr::null_mut();
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static DLG_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 static mut DLG_EDIT: HWND = NULL;
-static mut DLG_RESULT: Option<String> = None;
-static mut LAST_ANCHOR: HWND = NULL;
 static mut LAST_Z_TICK: DWORD = 0;
 static mut WIN_EVENT_HOOK: HANDLE = NULL;
-static mut FORCE_ABOVE: HWND = NULL;
+static mut OBJECT_HOOK: HANDLE = NULL;
 static mut TOPMOST_ON: bool = false;
 /// 期望层级与当前层级不一致时，连续多少个 tick 才真正切换（防 Win+D 动画瞬态）
 static mut LAYER_STREAK: u32 = 0;
 /// 层级重申计数器：即使状态没变，也每隔若干 tick 重新摆一次位置（自愈）
 static mut LAYER_TICK: u32 = 0;
-static mut LAST_COVER: HWND = NULL;
 static mut SHOT_N: u32 = 0;
 static mut LAST_STATE_KEY: u32 = u32::MAX;
 
@@ -166,31 +216,16 @@ unsafe fn save_screen_bmp(path: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     true
 }
 
-/// 诊断：覆盖者窗口的细节（矩形 / 样式 / 是否分层透明 / 是否 cloaked）
-unsafe fn describe(h: HWND) -> String {
-    if h.is_null() {
-        return "-".to_string();
-    }
-    let mut r: RECT = std::mem::zeroed();
-    GetWindowRect(h, &mut r);
-    let ex = GetWindowLongPtrW(h, -20) as DWORD; // GWL_EXSTYLE
-    format!(
-        "{} hwnd={:?} rect={}x{}+{}+{} ex=0x{:x} layered={} transparent={} cloaked={}",
-        class_of(h),
-        h,
-        r.right - r.left,
-        r.bottom - r.top,
-        r.left,
-        r.top,
-        ex,
-        ex & WS_EX_LAYERED != 0,
-        ex & WS_EX_TRANSPARENT != 0,
-        is_cloaked(h)
-    )
+// 只在 UI 线程短暂借用。不要在闭包内分派消息或调用可能重入窗口过程的 API。
+fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> T {
+    APP.with_borrow_mut(|slot| f(slot.as_mut().expect("UI initialized")))
 }
 
-fn app() -> &'static mut App {
-    unsafe { &mut *APP }
+fn geometry() -> (i32, i32, i32, i32) {
+    with_app(|a| {
+        let (w, h) = size_px(a);
+        (a.x, a.y, w, h)
+    })
 }
 
 fn w(s: &str) -> Vec<u16> {
@@ -211,111 +246,126 @@ pub fn dbg(msg: &str) {
 unsafe fn now_label() -> String {
     let mut st = SYSTEMTIME::default();
     GetLocalTime(&mut st);
-    format!("更新 {}:{:02}", st.wHour, st.wMinute)
+    format!("更新 {:02}:{:02}", st.wHour, st.wMinute)
 }
 
-unsafe fn size_px(a: &App) -> (i32, i32) {
+fn size_px(a: &App) -> (i32, i32) {
     (
         (BASE_W as f32 * a.scale).round() as i32,
         (BASE_H as f32 * a.scale).round() as i32,
     )
 }
 
-unsafe fn redraw() {
-    let a = app();
-    if let Some(c) = &a.canvas {
-        let label = now_label();
-        draw_widget(&a.gp, c, &a.theme, a.weather.as_ref(), &a.status, a.scale, &label, &a.stats.rows, &a.stats.row_sd);
-        c.present(a.hwnd, a.x, a.y);
+fn present_cached() -> bool {
+    let (canvas, hwnd, x, y) = with_app(|a| (a.canvas.clone(), a.hwnd, a.x, a.y));
+    canvas.is_some_and(|c| c.present(hwnd, x, y))
+}
+
+fn redraw() {
+    let (gp, canvas, theme, weather, status, scale, label, stats) = with_app(|a| {
+        let label = if a.stale && a.weather.is_some() {
+            format!("刷新失败 · {}", a.updated)
+        } else {
+            a.updated.clone()
+        };
+        (a.gp.clone(), a.canvas.clone(), a.theme.clone(), a.weather.clone(),
+         a.status.clone(), a.scale, label, a.stats)
+    });
+    if let Some(c) = canvas {
+        draw_widget(&gp, &c, &theme, weather.as_ref(), &status, scale, &label, &stats.rows, &stats.row_sd);
+        c.premultiply();
+        present_cached();
     }
 }
 
-unsafe fn resample_bg() {
-    let a = app();
-    let (w, h) = size_px(a);
-    // a.x / a.y 与 w / h 同为物理像素（进程是 Per-Monitor-Aware-V2，
-    // GetCursorPos / GetWindowRect / SM_CXSCREEN 都返回物理值），无需再乘缩放。
-    let st = sample(&a.gp, a.x, a.y, w, h);
-    a.stats = st;
-    a.theme = build_theme(&st);
-    let rs: Vec<String> = st.rows.iter().map(|v| format!("{:.3}", v)).collect();
-    let sds: Vec<String> = st.row_sd.iter().map(|v| format!("{:.3}", v)).collect();
-    dbg(&format!("rows[{}] at {},{} {}x{}", rs.join(" "), a.x, a.y, w, h));
-    dbg(&format!("sd  [{}]", sds.join(" ")));
+fn resample_bg() {
+    let (x, y, w, h) = geometry();
+    let gp = with_app(|a| a.gp.clone());
+    let st = sample(&gp, x, y, w, h);
+    with_app(|a| {
+        a.stats = st;
+        a.theme = build_theme(&st);
+    });
+    dbg(&format!("bg at {x},{y} {w}x{h} lum={:.3} ok={}", st.lum, st.ok));
 }
 
-unsafe fn rebuild_canvas() {
-    let a = app();
-    if let Some(c) = a.canvas.take() {
-        c.destroy(&a.gp);
+fn rebuild_canvas() {
+    let (gp, (w, h)) = with_app(|a| (a.gp.clone(), size_px(a)));
+    if let Some(canvas) = Canvas::new(&gp, w, h) {
+        let old = with_app(|a| a.canvas.replace(Rc::new(canvas)));
+        drop(old);
     }
-    let (w, h) = size_px(a);
-    a.canvas = Canvas::new(&a.gp, w, h);
 }
 
-unsafe fn post(hwnd: HWND, res: FetchResult) {
-    let b = Box::into_raw(Box::new(res));
-    PostMessageW(hwnd, WM_APP_DATA, 0, b as LPARAM);
+fn spawn_fetch() {
+    request_weather(None, false);
 }
 
-unsafe fn spawn_fetch() {
-    let a = app();
-    if a.fetching {
+fn request_weather(city: Option<String>, changed: bool) {
+    let job = with_app(|a| {
+        if !a.requests.begin(city, changed) {
+            return None;
+        }
+        Some((a.hwnd as isize, a.tx.clone(), a.cfg.clone(), a.requests.city.clone()))
+    });
+    let Some((hwnd, tx, cfg, city)) = job else { return };
+    std::thread::spawn(move || {
+        let result = fetch_weather(&cfg, city);
+        if tx.send(result).is_ok() {
+            // 消息仅作唤醒，不经 LPARAM 传递或解引用堆指针。
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
+        }
+    });
+}
+
+fn fetch_weather(cfg: &config::Config, city: Option<String>) -> FetchResult {
+    let (name, lat, lon) = if let Some(name) = city {
+        weather::geocode(&name).map_err(|e| format!("未找到该城市：{e}"))?
+    } else if cfg.has_loc {
+        (cfg.city.clone(), cfg.lat, cfg.lon)
+    } else {
+        let (name, lat, lon) = weather::locate_by_ip().map_err(|e| format!("定位失败：{e}"))?;
+        (weather::localize_name(&name, lat, lon).unwrap_or(name), lat, lon)
+    };
+    weather::fetch(lat, lon, &name, cfg.fahrenheit).map_err(|e| format!("天气获取失败：{e}"))
+}
+
+unsafe fn receive_weather(hwnd: HWND) {
+    let Some(result) = with_app(|a| a.rx.try_recv().ok()) else { return };
+    if !with_app(|a| a.requests.finish()) {
+        spawn_fetch();
         return;
     }
-    a.fetching = true;
-    let hwnd = a.hwnd as isize;
-    let city = a.cfg.city.clone();
-    let lat = a.cfg.lat;
-    let lon = a.cfg.lon;
-    let has_loc = a.cfg.has_loc;
-    let f = a.cfg.fahrenheit;
-    std::thread::spawn(move || {
-        let hwnd = hwnd as HWND;
-        let mut res = FetchResult { weather: None, error: None, city: city.clone(), lat, lon, has_loc };
-        let located = if has_loc {
-            Ok((city.clone(), lat, lon))
-        } else {
-            weather::locate_by_ip()
-        };
-        match located {
-            Ok((c, la, lo)) => {
-                let city = weather::localize_name(&c, la, lo).unwrap_or(c);
-                res.city = city.clone();
-                res.lat = la;
-                res.lon = lo;
-                res.has_loc = true;
-                match weather::fetch(la, lo, &city, f) {
-                    Ok(wx) => res.weather = Some(wx),
-                    Err(e) => res.error = Some(format!("天气获取失败：{e}")),
-                }
-            }
-            Err(e) => res.error = Some(format!("定位失败：{e}")),
+    let delay = match result {
+        Ok(wx) => {
+            let icon = code_to_icon(wx.current.code, wx.current.is_day);
+            let updated = now_label();
+            let cfg = with_app(|a| {
+                a.cfg.city = wx.city.clone();
+                a.cfg.lat = wx.lat;
+                a.cfg.lon = wx.lon;
+                a.cfg.has_loc = true;
+                a.weather = Some(wx);
+                a.updated = updated;
+                a.stale = false;
+                a.status.clear();
+                a.cfg.clone()
+            });
+            config::save(&cfg);
+            tray_update_icon(icon);
+            20 * 60_000
         }
-        post(hwnd, res);
-    });
-}
-
-unsafe fn spawn_geocode(hwnd: HWND, name: String, f: bool) {
-    let hwnd = hwnd as isize;
-    std::thread::spawn(move || {
-        let hwnd = hwnd as HWND;
-        let mut res = FetchResult { weather: None, error: None, city: String::new(), lat: 0.0, lon: 0.0, has_loc: false };
-        match weather::geocode(&name) {
-            Ok((c, la, lo)) => {
-                res.city = c.clone();
-                res.lat = la;
-                res.lon = lo;
-                res.has_loc = true;
-                match weather::fetch(la, lo, &c, f) {
-                    Ok(wx) => res.weather = Some(wx),
-                    Err(e) => res.error = Some(format!("天气获取失败：{e}")),
-                }
-            }
-            Err(e) => res.error = Some(format!("未找到该城市：{e}")),
+        Err(e) => {
+            dbg(&e);
+            with_app(|a| {
+                a.stale = true;
+                a.status = e;
+            });
+            120_000
         }
-        post(hwnd, res);
-    });
+    };
+    SetTimer(hwnd, IDT_FETCH, delay, std::ptr::null_mut());
+    redraw();
 }
 
 /// 桌面层窗口类名（壁纸 / 桌面图标 / 系统背板）。小组件要浮在它们之上、其它应用窗口之下。
@@ -343,7 +393,7 @@ static mut DWM_GET_WINDOW_ATTRIBUTE: Option<DwmGetWindowAttributeFn> = None;
 
 /// dwmapi.dll 动态加载（本机 MinGW 缺 libdwmapi.a，不能静态链接）
 unsafe fn load_dwm() {
-    if DWM_GET_WINDOW_ATTRIBUTE.is_some() {
+    if matches!(DWM_GET_WINDOW_ATTRIBUTE, Some(_)) {
         return;
     }
     let name = w("dwmapi.dll");
@@ -394,61 +444,6 @@ unsafe extern "system" fn scan_z(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
-/// 桌面层锚点：找出 Z 序最底端那一段「全是桌面层窗口」里最高的一个。
-///
-/// 做法：先找到**最低的非桌面窗口**（Z 序最靠下的应用/Shell 窗口），
-/// 它以下的所有窗口必然都是桌面层 —— 取其中最高者作锚点，小组件插在它正上方：
-/// 盖过壁纸/图标/背板，同时必然低于任何应用窗口。
-/// 直接定位 Progman（桌面根窗口）。用它兜底：见 `desktop_anchor` 的说明。
-unsafe fn progman_hwnd() -> HWND {
-    let cls = w("Progman");
-    FindWindowExW(NULL, NULL, cls.as_ptr(), std::ptr::null())
-}
-
-unsafe fn desktop_anchor(self_hwnd: HWND) -> HWND {
-    let mut scan = ZScan { self_hwnd, list: Vec::with_capacity(64) };
-    EnumWindows(Some(scan_z), &mut scan as *mut ZScan as LPARAM);
-
-    // EnumWindows 自顶向下；list[0] 最靠上
-    let list = &scan.list;
-    let mut split = 0usize; // 最低非桌面窗口的下一个下标；0 表示没有任何非桌面窗口
-    for (i, h) in list.iter().enumerate().rev() {
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(*h, buf.as_mut_ptr(), buf.len() as INT);
-        if n <= 0 || !is_desktop_class(&String::from_utf16_lossy(&buf[..n as usize])) {
-            split = i + 1;
-            break;
-        }
-    }
-    let mut anchor = if split < list.len() { list[split] } else { NULL };
-
-    if anchor.is_null() {
-        // 兜底：Z 序最底端压着非桌面窗口（搜狗输入法 SoPY_Status、NVIDIA 覆盖层等）时，
-        // 上面的算法会得出 split==len → anchor=NULL，于是「显示桌面」后组件再也抬不回来。
-        // 直接贴到 Progman 正上方：Progman 之下是壁纸，之上是所有应用窗口，
-        // 组件夹在中间既不被壁纸吃掉、也不会盖住任何应用。
-        let p = progman_hwnd();
-        if !p.is_null() && p != self_hwnd {
-            anchor = p;
-        }
-    }
-
-    unsafe {
-        if anchor != LAST_ANCHOR {
-            LAST_ANCHOR = anchor;
-            let tail: Vec<String> = list.iter().rev().take(10).map(|h| class_of(*h)).collect();
-            dbg(&format!(
-                "anchor={:?} split={}/{} bottom→up: {}",
-                anchor,
-                split,
-                list.len(),
-                tail.join(" | ")
-            ));
-        }
-    }
-    anchor
-}
-
 unsafe fn class_of(h: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as INT);
@@ -488,183 +483,6 @@ unsafe extern "system" fn dump_z_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
-/// 贴在桌面层：浮在壁纸/图标之上、任何应用窗口之下。
-/// 桌面露出时可见；有窗口压上来就被盖住 —— 只在纯桌面可见。
-unsafe fn root_of(h: HWND) -> HWND {
-    let r = GetAncestor(h, GA_ROOT);
-    if r.is_null() {
-        h
-    } else {
-        r
-    }
-}
-
-/// 谁盖住了小组件：在中心与两个角做命中测试，返回覆盖者的顶层窗口；都没被盖则返回 NULL
-unsafe fn covered_by(self_hwnd: HWND) -> HWND {
-    let a = app();
-    let (w, h) = size_px(a);
-    let pts = [(a.x + w / 2, a.y + h / 2), (a.x + 12, a.y + 12), (a.x + w - 12, a.y + h - 12)];
-    for (px, py) in pts {
-        let hit = WindowFromPoint(POINT { x: px, y: py });
-        if hit.is_null() {
-            continue;
-        }
-        let root = root_of(hit);
-        if root != self_hwnd {
-            return root;
-        }
-    }
-    NULL
-}
-
-unsafe fn apply_desktop_layer() {
-    let a = app();
-    if TOPMOST_ON {
-        // 已置顶（桌面露出）时不要动 Z 序，否则会把组件从置顶位置拉回 Progman 之下，
-        // 表现为「显示桌面后组件闪一下又消失」。
-        return;
-    }
-    let anchor = if !FORCE_ABOVE.is_null() { FORCE_ABOVE } else { desktop_anchor(a.hwnd) };
-    if anchor.is_null() {
-        // 找不到安全锚点时**保持现状**。此前退回 HWND_BOTTOM 会把窗口压到壁纸层以下，
-        // 结果就是「点一下桌面组件就不见了」。
-        return;
-    }
-    SetWindowPos(a.hwnd, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-}
-
-struct RawZ {
-    list: Vec<HWND>,
-}
-
-/// 原始 Z 序（含隐藏 / 最小化 / cloaked），用于精确定位自己与桌面层的相对位置
-unsafe extern "system" fn scan_raw(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let s = &mut *(lparam as *mut RawZ);
-    s.list.push(hwnd);
-    1
-}
-
-unsafe fn z_index(list: &[HWND], h: HWND) -> Option<usize> {
-    list.iter().position(|x| *x == h)
-}
-
-/// 精确自检：直接在原始 Z 序里看「自己上方是否压着桌面类窗口」。
-/// 返回（是否被桌面层压住, 状态文本, 压住自己的那个桌面窗口）
-///
-/// 注意：`WindowFromPoint` 对逐像素透明的分层窗口不可靠 —— 实测组件明明画在 Progman 之上、
-/// 截图也可见，命中测试却返回 Progman。判定一律用 Z 序，不用命中测试。
-unsafe fn z_self_check() -> (bool, String, HWND) {
-    let a = app();
-    let mut raw = RawZ { list: Vec::with_capacity(96) };
-    EnumWindows(Some(scan_raw), &mut raw as *mut RawZ as LPARAM);
-
-    let anchor = desktop_anchor(a.hwnd);
-    let self_idx = z_index(&raw.list, a.hwnd);
-    let anchor_idx = if anchor.is_null() { None } else { z_index(&raw.list, anchor) };
-
-    let mut above: HWND = NULL;
-    if let Some(si) = self_idx {
-        for h in raw.list.iter().take(si) {
-            if IsWindowVisible(*h) != 0
-                && IsIconic(*h) == 0
-                && !is_cloaked(*h)
-                && !is_empty_rect(*h)
-                && is_desktop_class(&class_of(*h))
-            {
-                above = *h;
-                break;
-            }
-        }
-    }
-
-    let status = format!(
-        "self_idx={:?}/{} anchor={:?}({:?}) above_desktop={} visible={} iconic={} cloaked={}",
-        self_idx,
-        raw.list.len(),
-        anchor,
-        anchor_idx,
-        if above.is_null() { "-".to_string() } else { class_of(above) },
-        IsWindowVisible(a.hwnd) != 0,
-        IsIconic(a.hwnd) != 0,
-        is_cloaked(a.hwnd)
-    );
-    (!above.is_null(), status, above)
-}
-
-/// 自检 + 自愈（每秒一次；WinEvent 触发时也会调，但不做日志/截图）
-/// 1. 自己被最小化 / 隐藏 → 立即还原。
-///    「返回桌面」会把所有顶层窗口最小化，组件是 WS_EX_TOOLWINDOW（无任务栏按钮），被最小化后
-///    用户没有任何手段还原它 —— 这正是「点返回桌面后组件消失」的最可能原因。
-/// 2. 被桌面层（壁纸/图标层）盖住 → 直接插到那个窗口上方。
-/// 3. 每次重推分层内容，防 DWM 在层级变动后丢画面。
-/// 高频自愈：从自己往上看，若紧邻上方是桌面类窗口（被桌面层压住），
-/// 就插到「这一段连续桌面窗口里最高的那个」之上 —— 仍然低于其上方的任何应用窗口。
-///
-/// 「返回桌面」会让资源管理器把 Progman 抬到最上面并持续维持，单次 SetWindowPos 会被立刻压回去，
-/// 所以必须高频重申（50ms）。
-///
-/// 注意 guard 上限：本机 Z 序里有 500+ 个窗口（输入法 / 截图工具等大量不可见窗口），
-/// 组件与 Progman 之间可能隔着 200+ 个窗口。原先 64 步的上限会在走到 Progman 之前就放弃，
-/// 表现为「点显示桌面后组件消失、手动最小化才出现」。这里放到 2048 并在找到桌面层后立即停止。
-unsafe fn raise_above_desktop(self_hwnd: HWND) -> bool {
-    if TOPMOST_ON {
-        return false; // 已置顶，无需再抬
-    }
-    let mut top: HWND = NULL;
-    let mut h = GetWindow(self_hwnd, GW_HWNDPREV);
-    let mut guard = 0;
-    while !h.is_null() && guard < 2048 {
-        guard += 1;
-        let blocks = IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) && !is_empty_rect(h);
-        if blocks {
-            if is_desktop_class(&class_of(h)) {
-                top = h;
-            } else {
-                break; // 上方是真正的应用窗口：停在它下面
-            }
-        }
-        h = GetWindow(h, GW_HWNDPREV);
-    }
-    if top.is_null() {
-        return false;
-    }
-    FORCE_ABOVE = top;
-    SetWindowPos(self_hwnd, top, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    true
-}
-
-/// 自己上方是否存在「会遮挡」的桌面层窗口（Progman / WorkerW 等）。
-///
-/// 「显示桌面」（Win+D / 点右下角）会把 Progman 从 Z 序底端直接抬到很靠上的位置，
-/// 中间隔着几百个不可见窗口，且中间可能夹着全屏透明覆盖层（如 NVIDIA CEF-OSC-WIDGET）。
-/// 这时 `raise_above_desktop` 会在第一个非桌面覆盖层处 break 而放弃，
-/// 必须改走「桌面锚点」路径：直接插到 Progman 正上方 —— 仍然低于其上方的所有应用窗口。
-unsafe fn desktop_above(self_hwnd: HWND) -> bool {
-    let a = app();
-    let (w, h) = size_px(a);
-    let (ax0, ay0, ax1, ay1) = (a.x, a.y, a.x + w, a.y + h);
-    let mut cur = GetWindow(self_hwnd, GW_HWNDPREV);
-    let mut guard = 0;
-    while !cur.is_null() && guard < 2048 {
-        guard += 1;
-        if IsWindowVisible(cur) != 0
-            && IsIconic(cur) == 0
-            && !is_cloaked(cur)
-            && !is_empty_rect(cur)
-            && is_desktop_class(&class_of(cur))
-        {
-            let mut r: RECT = std::mem::zeroed();
-            if GetWindowRect(cur, &mut r) != 0 {
-                if r.left < ax1 && r.right > ax0 && r.top < ay1 && r.bottom > ay0 {
-                    return true;
-                }
-            }
-        }
-        cur = GetWindow(cur, GW_HWNDPREV);
-    }
-    false
-}
-
 /// 覆盖层类名：全屏但视觉透明/点击穿透，不真正遮挡组件。
 ///
 /// `CEF-OSC-WIDGET`（NVIDIA GeForce Overlay）实测 rect 覆盖整个屏幕，
@@ -687,9 +505,8 @@ fn is_overlay_class(cls: &str) -> bool {
 ///
 /// 不用 `WindowFromPoint`：逐像素透明的分层窗口命中测试不可靠（会穿透到 Progman）。
 unsafe fn covering_windows(self_hwnd: HWND) -> Vec<HWND> {
-    let a = app();
-    let (w, h) = size_px(a);
-    let (ax0, ay0, ax1, ay1) = (a.x, a.y, a.x + w, a.y + h);
+    let (ax0, ay0, w, h) = geometry();
+    let (ax1, ay1) = (ax0 + w, ay0 + h);
 
     let mut scan = ZScan { self_hwnd, list: Vec::with_capacity(96) };
     EnumWindows(Some(scan_z), &mut scan as *mut ZScan as LPARAM);
@@ -710,31 +527,18 @@ unsafe fn covering_windows(self_hwnd: HWND) -> Vec<HWND> {
     out
 }
 
-unsafe fn app_covers_self(self_hwnd: HWND) -> bool {
-    !covering_windows(self_hwnd).is_empty()
-}
-
-/// 层级策略（每 50ms 跑一次，**幂等 + 自愈**）。
-///
-/// 旧实现靠扫描 Z 序猜「桌面锚点」来摆位置，Win+D 期间 Explorer 会把 Progman 抬到顶，
-/// 锚点会算到壁纸层以下 —— 这就是「连续几次 Win+D 后组件偶尔消失」的根因。
-/// 同时旧实现只在状态翻转时动作一次，一旦摆错就再也没有人纠正。
-///
-/// 新策略完全确定，不依赖锚点猜测：
-/// - 没有任何应用窗口盖住组件 → **置顶**（必然可见，盖过被抬起的 Progman）。
-/// - 有应用窗口盖住 → 取消置顶，并把自己插到**最底下那个遮挡窗口的正下方**
-///   （必然被所有应用盖住，但一定在壁纸之上，不会消失）。
-///
-/// 加迟滞：期望状态与当前状态不一致时要连续 3 个 tick（150ms）才切换，
-/// 过滤 Win+D 最小化/恢复动画期间的瞬态误判。
-/// 加自愈：即使状态没变，每 4 个 tick（200ms）也重新摆一次位置。
-unsafe fn apply_show_desktop_layer(self_hwnd: HWND) {
+/// 桌面露出时临时置顶，存在遮挡时降到最下方的遮挡应用之后。
+/// 连续三次检测一致才切换，避免 Win+D 动画期间反复跳动。
+/// 每四次检查重申位置，只提交缓存，不重新排版或预乘像素。
+unsafe fn apply_show_desktop_layer(self_hwnd: HWND, initial: bool) {
     let covers = covering_windows(self_hwnd);
     let covered = !covers.is_empty();
     let want_top = !covered;
     LAYER_TICK = LAYER_TICK.wrapping_add(1);
 
-    if want_top == TOPMOST_ON {
+    if initial {
+        TOPMOST_ON = want_top;
+    } else if want_top == TOPMOST_ON {
         LAYER_STREAK = 0;
         // 状态已对：低频重申，防别的窗口把组件挤下去
         if LAYER_TICK % 4 != 0 {
@@ -754,78 +558,57 @@ unsafe fn apply_show_desktop_layer(self_hwnd: HWND) {
         ));
     }
 
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     if TOPMOST_ON {
-        SetWindowPos(self_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else {
-        // 插到最底下那个遮挡窗口的正下方：必然被所有应用盖住，且一定在壁纸之上
-        if let Some(&lowest) = covers.last() {
-            FORCE_ABOVE = NULL;
-            SetWindowPos(self_hwnd, lowest, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(self_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    } else if let Some(&lowest) = covers.last() {
+        // hWndInsertAfter 位于组件上方。不能传入桌面窗口，否则组件会落到壁纸下。
+        if GetWindowLongPtrW(self_hwnd, -20) as DWORD & WS_EX_TOPMOST != 0 {
+            SetWindowPos(self_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+        if GetWindowLongPtrW(lowest, -20) as DWORD & WS_EX_TOPMOST == 0 {
+            SetWindowPos(self_hwnd, lowest, 0, 0, 0, 0, flags);
+        } else {
+            SetWindowPos(self_hwnd, NULL, 0, 0, 0, 0, flags);
         }
     }
-    // 分层窗口在 Z 序变动后内容会丢失，必须立刻重推画面
-    redraw();
+    present_cached();
 }
 
-/// 从自己往下看：在遇到桌面层之前是否先撞见应用窗口 —— 是则说明自己跑到应用上面去了，需要降回去
-unsafe fn app_below_before_desktop(self_hwnd: HWND) -> bool {
-    let mut h = GetWindow(self_hwnd, GW_HWNDNEXT);
-    let mut guard = 0;
-    while !h.is_null() && guard < 256 {
-        guard += 1;
-        let blocks = IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) && !is_empty_rect(h);
-        if blocks {
-            return !is_desktop_class(&class_of(h));
-        }
-        h = GetWindow(h, GW_HWNDNEXT);
-    }
-    false
-}
-
-unsafe fn self_check(verbose: bool) {
-    let a = app();
-    if IsIconic(a.hwnd) != 0 {
-        dbg("self ICONIC（被最小化）-> SW_SHOWNORMAL");
-        ShowWindow(a.hwnd, SW_SHOWNORMAL);
-    } else if IsWindowVisible(a.hwnd) == 0 {
-        dbg("self HIDDEN -> SW_SHOW");
-        ShowWindow(a.hwnd, SW_SHOW);
+unsafe fn self_check(hwnd: HWND, verbose: bool) {
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+    } else if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOW);
     }
 
-    apply_show_desktop_layer(a.hwnd);
+    apply_show_desktop_layer(hwnd, false);
 
     if verbose {
-        // 只在状态变化时写日志，避免每秒刷一行
-        let key = (TOPMOST_ON as u32) | ((IsWindowVisible(a.hwnd) == 0) as u32) << 1;
+        let key = (TOPMOST_ON as u32) | ((IsWindowVisible(hwnd) == 0) as u32) << 1;
         if key != LAST_STATE_KEY {
             LAST_STATE_KEY = key;
-            let (_, status, _) = z_self_check();
-            dbg(&format!("state {status} topmost={TOPMOST_ON}"));
+            dbg(&format!("state topmost={} visible={}", key & 1, key & 2 == 0));
         }
-
-        // 诊断：每 tick 截图（环形覆盖，保留最近 40 张）
         if let Ok(dir) = std::env::var("WEATHER_WIDGET_SHOTS") {
-            let (w, h) = size_px(a);
+            let (x, y, w, h) = geometry();
             let n = SHOT_N;
-            SHOT_N += 1;
+            SHOT_N = n.wrapping_add(1);
             let path = format!("{dir}\\tick{:03}.bmp", n % 40);
-            let ok = save_screen_bmp(&path, a.x, a.y, w, h);
-            if !ok {
-                dbg(&format!("  shot failed {path}"));
+            if !save_screen_bmp(&path, x, y, w, h) {
+                dbg(&format!("shot failed {path}"));
             }
         }
     }
-    redraw();
 }
 
 /// WinEvent 回调：前台切换 / 窗口显示隐藏 / Z 序重排时，立刻重新贴回桌面层。
 /// 回调里不直接调 SetWindowPos（会重入），改为给自己投一条消息。
 unsafe extern "system" fn win_event_proc(_hook: HWND, _event: DWORD, _hwnd: HWND, _obj: LONG, _child: LONG, _thread: DWORD, _time: DWORD) {
-    let a = APP;
-    if a.is_null() {
-        return;
+    let hwnd = APP.with_borrow(|slot| slot.as_ref().map(|a| a.hwnd));
+    if let Some(hwnd) = hwnd {
+        PostMessageW(hwnd, WM_APP_Z, 0, 0);
     }
-    PostMessageW((*a).hwnd, WM_APP_Z, 0, 0);
 }
 
 unsafe fn install_win_event_hook() {
@@ -841,7 +624,7 @@ unsafe fn install_win_event_hook() {
     if WIN_EVENT_HOOK.is_null() {
         dbg("SetWinEventHook(FOREGROUND) 失败");
     }
-    let h2 = SetWinEventHook(
+    OBJECT_HOOK = SetWinEventHook(
         EVENT_OBJECT_SHOW,
         EVENT_OBJECT_REORDER,
         NULL,
@@ -850,16 +633,15 @@ unsafe fn install_win_event_hook() {
         0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
     );
-    if h2.is_null() {
+    if OBJECT_HOOK.is_null() {
         dbg("SetWinEventHook(SHOW..REORDER) 失败");
     }
 }
 
 /// 启动/改分辨率后：把窗口整个夹回所在显示器的工作区，避免一半在屏外
 unsafe fn clamp_to_screen() {
-    let a = app();
-    let (w, h) = size_px(a);
-    let pt = POINT { x: a.x + w / 2, y: a.y + h / 2 };
+    let (x, y, w, h) = geometry();
+    let pt = POINT { x: x + w / 2, y: y + h / 2 };
     let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
@@ -869,74 +651,80 @@ unsafe fn clamp_to_screen() {
     let r = mi.rcWork;
     let max_x = (r.right - w).max(r.left);
     let max_y = (r.bottom - h).max(r.top);
-    let nx = a.x.clamp(r.left, max_x);
-    let ny = a.y.clamp(r.top, max_y);
-    if nx != a.x || ny != a.y {
-        a.x = nx;
-        a.y = ny;
-        a.cfg.x = nx;
-        a.cfg.y = ny;
-        a.cfg.has_pos = true;
-        config::save(&a.cfg);
-        dbg(&format!("clamp to {},{}", nx, ny));
+    let nx = x.clamp(r.left, max_x);
+    let ny = y.clamp(r.top, max_y);
+    if nx != x || ny != y {
+        let cfg = with_app(|a| {
+            a.x = nx;
+            a.y = ny;
+            a.cfg.x = nx;
+            a.cfg.y = ny;
+            a.cfg.has_pos = true;
+            a.cfg.clone()
+        });
+        config::save(&cfg);
     }
 }
 
-unsafe fn snap_to_edges() {
-    let a = app();
-    let mon = MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST);
+unsafe fn snap_to_edges(hwnd: HWND) {
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
     if GetMonitorInfoW(mon, &mut mi) != 0 {
-        let (w, h) = size_px(a);
-        let m = 14;
-        if (a.x - mi.rcWork.left).abs() < m {
-            a.x = mi.rcWork.left;
-        }
-        if (a.y - mi.rcWork.top).abs() < m {
-            a.y = mi.rcWork.top;
-        }
-        if (a.x + w - mi.rcWork.right).abs() < m {
-            a.x = mi.rcWork.right - w;
-        }
-        if (a.y + h - mi.rcWork.bottom).abs() < m {
-            a.y = mi.rcWork.bottom - h;
-        }
+        with_app(|a| {
+            let (w, h) = size_px(a);
+            let m = 14;
+            if (a.x - mi.rcWork.left).abs() < m {
+                a.x = mi.rcWork.left;
+            }
+            if (a.y - mi.rcWork.top).abs() < m {
+                a.y = mi.rcWork.top;
+            }
+            if (a.x + w - mi.rcWork.right).abs() < m {
+                a.x = mi.rcWork.right - w;
+            }
+            if (a.y + h - mi.rcWork.bottom).abs() < m {
+                a.y = mi.rcWork.bottom - h;
+            }
+        });
     }
 }
 
 unsafe fn handle_cmd(id: usize) {
-    let a = app();
     match id {
         IDM_REFRESH => spawn_fetch(),
         IDM_CITY => open_city_dialog(),
         IDM_UNIT => {
-            a.cfg.fahrenheit = !a.cfg.fahrenheit;
-            config::save(&a.cfg);
-            spawn_fetch();
+            let cfg = with_app(|a| {
+                a.cfg.fahrenheit = !a.cfg.fahrenheit;
+                a.cfg.clone()
+            });
+            config::save(&cfg);
+            request_weather(None, true);
         }
         IDM_AUTOSTART => {
             let on = !autostart::is_enabled();
             let ok = autostart::set_enabled(on);
             dbg(&format!("autostart -> {} ok={}", on, ok));
-            a.status = if !ok {
+            let status = if !ok {
                 "设置开机自启失败".to_string()
             } else if on {
                 "已开启开机自启".to_string()
             } else {
                 "已关闭开机自启".to_string()
             };
+            with_app(|a| a.status = status);
             redraw();
         }
         IDM_EXIT => {
-            DestroyWindow(a.hwnd);
+            DestroyWindow(with_app(|a| a.hwnd));
         }
         _ => {}
     }
 }
 
 unsafe fn show_menu() {
-    let a = app();
+    let (hwnd, fahrenheit) = with_app(|a| (a.hwnd, a.cfg.fahrenheit));
     let menu = CreatePopupMenu();
     let t1 = w("立即刷新");
     let t2 = w("切换城市…");
@@ -947,7 +735,7 @@ unsafe fn show_menu() {
     AppendMenuW(menu, MF_STRING, IDM_CITY, t2.as_ptr());
     AppendMenuW(
         menu,
-        MF_STRING | if a.cfg.fahrenheit { MF_CHECKED } else { MF_UNCHECKED },
+        MF_STRING | if fahrenheit { MF_CHECKED } else { MF_UNCHECKED },
         IDM_UNIT,
         t3.as_ptr(),
     );
@@ -962,8 +750,8 @@ unsafe fn show_menu() {
 
     let mut pt = POINT::default();
     GetCursorPos(&mut pt);
-    SetForegroundWindow(a.hwnd);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, a.hwnd, std::ptr::null());
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
     DestroyMenu(menu);
     if cmd != 0 {
         handle_cmd(cmd as usize);
@@ -977,7 +765,8 @@ unsafe fn tray_add(hwnd: HWND) {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
-    let icon = trayicon::make_icon(&app().gp, Icon::PartlyDay, trayicon::small_icon_size());
+    let gp = with_app(|a| a.gp.clone());
+    let icon = trayicon::make_icon(&gp, Icon::PartlyDay, trayicon::small_icon_size());
     nid.hIcon = if icon.is_null() { LoadIconW(NULL, IDI_APPLICATION as LPCWSTR) } else { icon };
     let tip = w("天气小组件（右键菜单）");
     for (i, c) in tip.iter().enumerate() {
@@ -993,14 +782,14 @@ unsafe fn tray_add(hwnd: HWND) {
 
 /// 天气变化后刷新托盘图标
 unsafe fn tray_update_icon(kind: Icon) {
-    let a = app();
-    let icon = trayicon::make_icon(&a.gp, kind, trayicon::small_icon_size());
+    let (hwnd, gp) = with_app(|a| (a.hwnd, a.gp.clone()));
+    let icon = trayicon::make_icon(&gp, kind, trayicon::small_icon_size());
     if icon.is_null() {
         return;
     }
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as DWORD;
-    nid.hWnd = a.hwnd;
+    nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_ICON;
     nid.hIcon = icon;
@@ -1025,17 +814,17 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 if len > 0 {
                     let mut buf = vec![0u16; (len + 1) as usize];
                     GetWindowTextW(DLG_EDIT, buf.as_mut_ptr(), len + 1);
-                    DLG_RESULT = Some(String::from_utf16_lossy(&buf[..len as usize]));
+                    DLG_RESULT.set(Some(String::from_utf16_lossy(&buf[..len as usize])));
                 }
                 DestroyWindow(hwnd);
             } else if id == 2 {
-                DLG_RESULT = None;
+                DLG_RESULT.set(None);
                 DestroyWindow(hwnd);
             }
             0
         }
         WM_CLOSE => {
-            DLG_RESULT = None;
+            DLG_RESULT.set(None);
             DestroyWindow(hwnd);
             0
         }
@@ -1045,7 +834,7 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 }
 
 unsafe fn open_city_dialog() {
-    let a = app();
+    let owner = with_app(|a| a.hwnd);
     let hinst = GetModuleHandleW(std::ptr::null());
     let cls = w("WxCityDlg");
     let wc = WNDCLASSEXW {
@@ -1078,7 +867,7 @@ unsafe fn open_city_dialog() {
         (sh - dh) / 2,
         dw,
         dh,
-        a.hwnd,
+        owner,
         NULL,
         hinst,
         std::ptr::null_mut(),
@@ -1151,7 +940,7 @@ unsafe fn open_city_dialog() {
         std::ptr::null_mut(),
     );
 
-    DLG_RESULT = None;
+    DLG_RESULT.set(None);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(DLG_EDIT);
@@ -1163,8 +952,8 @@ unsafe fn open_city_dialog() {
         }
         let r = GetMessageW(&mut msg, NULL, 0, 0);
         if r <= 0 {
-            PostMessageW(a.hwnd, WM_CLOSE, 0, 0);
-            break;
+            PostQuitMessage(msg.wParam as i32);
+            return;
         }
         if IsDialogMessageW(dlg, &msg) != 0 {
             continue;
@@ -1176,9 +965,9 @@ unsafe fn open_city_dialog() {
     if let Some(name) = DLG_RESULT.take() {
         let name = name.trim().to_string();
         if !name.is_empty() {
-            a.status = format!("正在查询 {}…", name);
+            with_app(|a| a.status = format!("正在查询 {}…", name));
             redraw();
-            spawn_geocode(a.hwnd, name, a.cfg.fahrenheit);
+            request_weather(Some(name), true);
         }
     }
 }
@@ -1197,38 +986,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             let now = GetTickCount();
             if now.wrapping_sub(LAST_Z_TICK) >= 60 {
                 LAST_Z_TICK = now;
-                self_check(false);
+                self_check(hwnd, false);
             }
             0
         }
         WM_LBUTTONDOWN => {
-            let a = app();
             let mut p = POINT::default();
             GetCursorPos(&mut p);
-            a.dragging = Some((p.x - a.x, p.y - a.y));
+            with_app(|a| a.dragging = Some((p.x - a.x, p.y - a.y)));
             SetCapture(hwnd);
             0
         }
         WM_MOUSEMOVE => {
-            let a = app();
-            if let Some((dx, dy)) = a.dragging {
+            if let Some((dx, dy)) = with_app(|a| a.dragging) {
                 let mut p = POINT::default();
                 GetCursorPos(&mut p);
-                a.x = p.x - dx;
-                a.y = p.y - dy;
-                redraw();
+                with_app(|a| {
+                    a.x = p.x - dx;
+                    a.y = p.y - dy;
+                });
+                present_cached();
             }
             0
         }
         WM_LBUTTONUP => {
-            let a = app();
-            if a.dragging.take().is_some() {
+            if with_app(|a| a.dragging.take()).is_some() {
                 ReleaseCapture();
-                snap_to_edges();
-                a.cfg.x = a.x;
-                a.cfg.y = a.y;
-                a.cfg.has_pos = true;
-                config::save(&a.cfg);
+                snap_to_edges(hwnd);
+                let cfg = with_app(|a| {
+                    a.cfg.x = a.x;
+                    a.cfg.y = a.y;
+                    a.cfg.has_pos = true;
+                    a.cfg.clone()
+                });
+                config::save(&cfg);
                 resample_bg();
                 redraw();
             }
@@ -1250,56 +1041,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_APP_DATA => {
-            let b = Box::from_raw(lparam as *mut FetchResult);
-            let a = app();
-            a.fetching = false;
-            if b.has_loc {
-                a.cfg.city = b.city.clone();
-                a.cfg.lat = b.lat;
-                a.cfg.lon = b.lon;
-                a.cfg.has_loc = true;
-            }
-            if let Some(wx) = b.weather {
-                dbg(&format!("天气获取成功 city={} temp={}", wx.city, wx.current.temp));
-                tray_update_icon(code_to_icon(wx.current.code, wx.current.is_day));
-                a.weather = Some(wx);
-                a.status.clear();
-                config::save(&a.cfg);
-                SetTimer(a.hwnd, IDT_FETCH, 20 * 60_000, std::ptr::null_mut());
-            } else if let Some(e) = b.error {
-                dbg(&format!("天气获取失败: {e}"));
-                a.status = e;
-                // 失败后 2 分钟重试，避免等到下一个 20 分钟周期
-                SetTimer(a.hwnd, IDT_FETCH, 120_000, std::ptr::null_mut());
-            }
-            redraw();
+            receive_weather(hwnd);
             0
         }
         WM_TIMER => {
-            let a = app();
             match wparam {
-                IDT_SMOKE => {
-                    dbg("smoke: message loop ready");
+                IDT_SMOKE if with_app(|a| a.smoke) => {
+                    if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && present_cached() {
+                        dbg("smoke: message loop ready");
+                    } else {
+                        dbg("smoke: window or layered bitmap unavailable");
+                        std::process::exit(3);
+                    }
                     DestroyWindow(hwnd);
                 }
-                IDT_CLOCK => redraw(),
                 IDT_BG => {
                     resample_bg();
                     redraw();
                 }
-                IDT_Z => self_check(true),
-                IDT_ZFAST => {
-                    // 50ms 高频：层级唯一裁决点（幂等 + 迟滞 + 自愈，见 apply_show_desktop_layer）
-                    let a = app();
-                    apply_show_desktop_layer(a.hwnd);
-                    // 分层窗口（UpdateLayeredWindow）在 DWM 合成变化后可能丢内容，
-                    // 50ms 重推一次成本可接受，换来「任何时刻都不空白」。
-                    redraw();
+                IDT_Z => {
+                    receive_weather(hwnd); // 如果工作线程的唤醒消息投递失败，在这里补收。
+                    self_check(hwnd, true);
                 }
+                IDT_ZFAST => apply_show_desktop_layer(hwnd, false),
                 IDT_FETCH => spawn_fetch(),
                 _ => {}
             }
-            let _ = a;
             0
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DISPLAYCHANGE => {
@@ -1309,12 +1076,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_DPICHANGED => {
-            let a = app();
             let dpi = GetDpiForWindow(hwnd);
             if dpi > 0 {
                 let s = dpi as f32 / 96.0;
-                if (s - a.scale).abs() > 0.01 {
-                    a.scale = s;
+                if with_app(|a| (s - a.scale).abs() > 0.01) {
+                    with_app(|a| a.scale = s);
                     rebuild_canvas();
                     resample_bg();
                     redraw();
@@ -1323,8 +1089,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_DESTROY => {
-            let a = app();
-            KillTimer(hwnd, IDT_CLOCK);
+            KillTimer(hwnd, IDT_SMOKE);
             KillTimer(hwnd, IDT_FETCH);
             KillTimer(hwnd, IDT_BG);
             KillTimer(hwnd, IDT_Z);
@@ -1333,10 +1098,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 UnhookWinEvent(WIN_EVENT_HOOK);
                 WIN_EVENT_HOOK = NULL;
             }
-            tray_remove(hwnd);
-            if let Some(c) = a.canvas.take() {
-                c.destroy(&a.gp);
+            if !OBJECT_HOOK.is_null() {
+                UnhookWinEvent(OBJECT_HOOK);
+                OBJECT_HOOK = NULL;
             }
+            tray_remove(hwnd);
+            drop(with_app(|a| a.canvas.take()));
             PostQuitMessage(0);
             0
         }
@@ -1349,7 +1116,7 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let gp = match Gp::load() {
-            Some(g) => Arc::new(g),
+            Some(g) => Rc::new(g),
             None => {
                 dbg("GDI+ 加载失败");
                 return;
@@ -1424,10 +1191,11 @@ fn main() {
         let stats = BgStats::default();
         let theme = build_theme(&stats);
 
-        let app_box = Box::new(App {
+        let (tx, rx) = mpsc::channel();
+        APP.set(Some(App {
             gp: gp.clone(),
             hwnd: NULL,
-            canvas,
+            canvas: canvas.map(Rc::new),
             theme,
             stats,
             weather: None,
@@ -1437,9 +1205,13 @@ fn main() {
             y,
             scale,
             dragging: None,
-            fetching: false,
-        });
-        APP = Box::into_raw(app_box);
+            updated: String::new(),
+            smoke,
+            stale: false,
+            requests: Requests::default(),
+            tx,
+            rx,
+        }));
 
         let hinst = GetModuleHandleW(std::ptr::null());
         let cls = w("WeatherWidgetWnd");
@@ -1447,7 +1219,7 @@ fn main() {
         let cls_icon_sm = trayicon::make_icon(&gp, Icon::PartlyDay, trayicon::small_icon_size());
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -1479,10 +1251,9 @@ fn main() {
         if hwnd.is_null() {
             return;
         }
-        app().hwnd = hwnd;
+        with_app(|a| a.hwnd = hwnd);
         clamp_to_screen();
 
-        SetTimer(hwnd, IDT_CLOCK, 30_000, std::ptr::null_mut());
         SetTimer(hwnd, IDT_BG, 60_000, std::ptr::null_mut());
         SetTimer(hwnd, IDT_Z, 1_000, std::ptr::null_mut());
         SetTimer(hwnd, IDT_ZFAST, 50, std::ptr::null_mut());
@@ -1491,12 +1262,11 @@ fn main() {
         tray_add(hwnd);
         install_win_event_hook();
         ShowWindow(hwnd, SW_SHOW);
-        apply_desktop_layer();
+        apply_show_desktop_layer(hwnd, true);
         resample_bg();
-        dbg(&format!("bg lum={:.3} std={:.3} edge={:.3} ok={}", app().stats.lum, app().stats.std, app().stats.edge, app().stats.ok));
         redraw();
         if smoke {
-            // Exercise the real window, tray and timers without geolocation or registry writes.
+            // 使用真实窗口、托盘和定时器，跳过 IP 定位及自启动路径同步。
             SetTimer(hwnd, IDT_SMOKE, 10_000, std::ptr::null_mut());
         } else {
             spawn_fetch();
@@ -1512,5 +1282,6 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(APP.take());
     }
 }

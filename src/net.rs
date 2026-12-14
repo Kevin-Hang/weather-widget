@@ -38,7 +38,10 @@ extern "system" {
         dwContext: usize,
     ) -> BOOL;
     fn WinHttpReceiveResponse(hRequest: HANDLE, lpReserved: *mut c_void) -> BOOL;
-    fn WinHttpQueryDataAvailable(hRequest: HANDLE, lpdwNumberOfBytesAvailable: *mut DWORD) -> BOOL;
+    fn WinHttpQueryHeaders(
+        request: HANDLE, level: DWORD, name: LPCWSTR, buffer: *mut c_void,
+        length: *mut DWORD, index: *mut DWORD,
+    ) -> BOOL;
     fn WinHttpReadData(
         hRequest: HANDLE,
         lpBuffer: *mut c_void,
@@ -59,37 +62,9 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-struct Url {
-    https: bool,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-fn parse_url(url: &str) -> Result<Url, String> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("不支持的协议".into());
-    };
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match hostport.rfind(':') {
-        Some(i) => (
-            hostport[..i].to_string(),
-            hostport[i + 1..].parse::<u16>().unwrap_or(if https { 443 } else { 80 }),
-        ),
-        None => (hostport.to_string(), if https { 443 } else { 80 }),
-    };
-    Ok(Url { https, host, port, path: path.to_string() })
-}
-
 pub fn http_get(url: &str) -> Result<String, String> {
-    let u = parse_url(url)?;
+    let rest = url.strip_prefix("https://").ok_or("需要 HTTPS")?;
+    let (server, resource) = rest.split_once('/').ok_or("无效 URL")?;
     unsafe {
         let agent = w("WeatherWidget/1.0");
         let session = WinHttpOpen(
@@ -104,18 +79,17 @@ pub fn http_get(url: &str) -> Result<String, String> {
         }
         WinHttpSetTimeouts(session, 8000, 8000, 10000, 15000);
 
-        let host = w(&u.host);
-        let connect = WinHttpConnect(session, host.as_ptr(), u.port, 0);
+        let host = w(server);
+        let connect = WinHttpConnect(session, host.as_ptr(), 443, 0);
         if connect.is_null() {
             WinHttpCloseHandle(session);
             return Err("WinHttpConnect 失败".into());
         }
 
         let verb = w("GET");
-        let path = w(&u.path);
+        let path = w(&format!("/{resource}"));
         let accept: [u16; 2] = [b'*' as u16, 0];
         let accept_types: [*const u16; 2] = [accept.as_ptr(), std::ptr::null()];
-        let flags = if u.https { WINHTTP_FLAG_SECURE } else { 0 };
         let request = WinHttpOpenRequest(
             connect,
             verb.as_ptr(),
@@ -123,7 +97,7 @@ pub fn http_get(url: &str) -> Result<String, String> {
             std::ptr::null(),
             std::ptr::null(),
             accept_types.as_ptr(),
-            flags,
+            WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
             WinHttpCloseHandle(connect);
@@ -148,28 +122,38 @@ pub fn http_get(url: &str) -> Result<String, String> {
             return Err("网络请求失败".into());
         }
 
-        let mut body: Vec<u8> = Vec::with_capacity(16 * 1024);
-        loop {
-            let mut avail: DWORD = 0;
-            if WinHttpQueryDataAvailable(request, &mut avail) == 0 || avail == 0 {
-                break;
-            }
-            let mut buf = vec![0u8; avail as usize];
-            let mut read: DWORD = 0;
-            if WinHttpReadData(request, buf.as_mut_ptr() as *mut c_void, avail, &mut read) == 0 || read == 0 {
-                break;
-            }
-            buf.truncate(read as usize);
-            body.extend_from_slice(&buf);
-            if body.len() > 4 * 1024 * 1024 {
-                break;
-            }
-        }
-
+        let result = read_response(request);
         WinHttpCloseHandle(request);
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
-
-        String::from_utf8(body).map_err(|_| "响应不是 UTF-8".to_string())
+        result
     }
+}
+
+unsafe fn read_response(request: HANDLE) -> Result<String, String> {
+    const STATUS_AS_NUMBER: DWORD = 19 | 0x2000_0000;
+    let mut status: DWORD = 0;
+    let mut len = std::mem::size_of::<DWORD>() as DWORD;
+    if WinHttpQueryHeaders(
+        request, STATUS_AS_NUMBER, std::ptr::null(), (&mut status as *mut DWORD).cast(),
+        &mut len, std::ptr::null_mut(),
+    ) == 0 || !(200..300).contains(&status) {
+        return Err(format!("HTTP 状态异常 {status}"));
+    }
+    let mut body = Vec::with_capacity(16 * 1024);
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut read = 0;
+        if WinHttpReadData(request, buf.as_mut_ptr().cast(), buf.len() as DWORD, &mut read) == 0 {
+            return Err("读取响应失败".into());
+        }
+        if read == 0 {
+            break;
+        }
+        if body.len() + read as usize > 4 * 1024 * 1024 {
+            return Err("响应过大".into());
+        }
+        body.extend_from_slice(&buf[..read as usize]);
+    }
+    String::from_utf8(body).map_err(|_| "响应不是 UTF-8".to_string())
 }

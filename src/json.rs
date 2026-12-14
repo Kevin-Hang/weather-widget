@@ -34,12 +34,8 @@ impl Json {
             _ => None,
         }
     }
-    /// 取对象数组里的数值序列
-    pub fn nums(&self) -> Vec<f64> {
-        match self {
-            Json::Arr(a) => a.iter().filter_map(|v| v.f64()).collect(),
-            _ => Vec::new(),
-        }
+    pub fn number_at(&self, key: &str, index: usize) -> Option<f64> {
+        self.get(key)?.arr()?.get(index)?.f64()
     }
 }
 
@@ -61,11 +57,11 @@ impl<'a> P<'a> {
             0
         }
     }
-    fn value(&mut self) -> Option<Json> {
+    fn value(&mut self, remaining: usize) -> Option<Json> {
         self.ws();
         match self.peek() {
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' => self.object(remaining.checked_sub(1)?),
+            b'[' => self.array(remaining.checked_sub(1)?),
             b'"' => self.string().map(Json::Str),
             b't' => self.lit(b"true", Json::Bool(true)),
             b'f' => self.lit(b"false", Json::Bool(false)),
@@ -83,15 +79,34 @@ impl<'a> P<'a> {
     }
     fn number(&mut self) -> Option<Json> {
         let start = self.i;
-        while self.i < self.b.len()
-            && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-        {
+        if self.peek() == b'-' {
             self.i += 1;
         }
-        if start == self.i {
-            return None;
+        if self.peek() == b'0' {
+            self.i += 1;
+        } else {
+            self.digits()?;
         }
-        std::str::from_utf8(&self.b[start..self.i]).ok()?.parse::<f64>().ok().map(Json::Num)
+        if self.peek() == b'.' {
+            self.i += 1;
+            self.digits()?;
+        }
+        if matches!(self.peek(), b'e' | b'E') {
+            self.i += 1;
+            if matches!(self.peek(), b'+' | b'-') {
+                self.i += 1;
+            }
+            self.digits()?;
+        }
+        let n = std::str::from_utf8(&self.b[start..self.i]).ok()?.parse::<f64>().ok()?;
+        n.is_finite().then_some(Json::Num(n))
+    }
+    fn digits(&mut self) -> Option<()> {
+        let start = self.i;
+        while self.peek().is_ascii_digit() {
+            self.i += 1;
+        }
+        (self.i > start).then_some(())
     }
     fn string(&mut self) -> Option<String> {
         if self.peek() != b'"' {
@@ -150,22 +165,25 @@ impl<'a> P<'a> {
                     while end < self.b.len() && self.b[end] != b'"' && self.b[end] != b'\\' {
                         end += 1;
                     }
+                    if self.b[start..end].iter().any(|&b| b < 0x20) {
+                        return None;
+                    }
                     out.push_str(std::str::from_utf8(&self.b[start..end]).ok()?);
                     self.i = end;
                 }
             }
         }
     }
-    fn array(&mut self) -> Option<Json> {
+    fn array(&mut self, remaining: usize) -> Option<Json> {
         self.i += 1; // [
         let mut v = Vec::new();
         loop {
             self.ws();
-            if self.peek() == b']' {
+            if v.is_empty() && self.peek() == b']' {
                 self.i += 1;
                 return Some(Json::Arr(v));
             }
-            v.push(self.value()?);
+            v.push(self.value(remaining)?);
             self.ws();
             match self.peek() {
                 b',' => self.i += 1,
@@ -177,12 +195,12 @@ impl<'a> P<'a> {
             }
         }
     }
-    fn object(&mut self) -> Option<Json> {
+    fn object(&mut self, remaining: usize) -> Option<Json> {
         self.i += 1; // {
         let mut kv = Vec::new();
         loop {
             self.ws();
-            if self.peek() == b'}' {
+            if kv.is_empty() && self.peek() == b'}' {
                 self.i += 1;
                 return Some(Json::Obj(kv));
             }
@@ -192,7 +210,7 @@ impl<'a> P<'a> {
                 return None;
             }
             self.i += 1;
-            let v = self.value()?;
+            let v = self.value(remaining)?;
             kv.push((k, v));
             self.ws();
             match self.peek() {
@@ -210,5 +228,28 @@ impl<'a> P<'a> {
 pub fn parse(text: &str) -> Option<Json> {
     let b = text.as_bytes();
     let mut p = P { b, i: 0 };
-    p.value()
+    let value = p.value(64)?;
+    p.ws();
+    (p.i == b.len()).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_mixed_nesting() {
+        for depth in [32, 33, 10000] {
+            let input = format!("{}0{}", r#"[{"a":"#.repeat(depth), "}]".repeat(depth));
+            assert_eq!(parse(&input).is_some(), depth <= 32);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_or_partial_input() {
+        for bad in ["[] true", "[1,]", "{\"x\":1,}", "01", "+1", "1.", "1e999", "\"a\nb\""] {
+            assert!(parse(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(parse(" -1.42e+2 \n").unwrap().f64(), Some(-142.0));
+    }
 }

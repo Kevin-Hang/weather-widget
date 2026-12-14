@@ -29,21 +29,23 @@ pub struct Current {
 #[derive(Clone)]
 pub struct Hour {
     pub label: String,
-    pub temp: f64,
-    pub code: i32,
-    pub is_day: bool,
+    pub temp: Option<f64>,
+    pub code: Option<i32>,
+    pub is_day: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct Day {
     pub label: String,
-    pub code: i32,
-    pub tmax: f64,
-    pub tmin: f64,
+    pub code: Option<i32>,
+    pub tmax: Option<f64>,
+    pub tmin: Option<f64>,
 }
 
 #[derive(Clone)]
 pub struct Weather {
+    pub lat: f64,
+    pub lon: f64,
     pub city: String,
     pub current: Current,
     pub hours: Vec<Hour>,
@@ -161,17 +163,25 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+fn checked_location(city: String, lat: f64, lon: f64) -> Result<(String, f64, f64), String> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon)
+        || city.chars().any(char::is_control) || city.len() > 256 {
+        return Err("无效的城市或坐标".into());
+    }
+    Ok((city, lat, lon))
+}
+
 /// IP 定位，返回 (城市名, 纬度, 经度)
 pub fn locate_by_ip() -> Result<(String, f64, f64), String> {
-    let body = http_get("http://ip-api.com/json/?lang=zh&fields=status,city,lat,lon")?;
+    let body = http_get("https://ipwho.is/?fields=success,city,latitude,longitude")?;
     let j = json::parse(&body).ok_or("定位响应解析失败")?;
-    if j.get("status").and_then(|v| v.str()) != Some("success") {
+    if !matches!(j.get("success"), Some(Json::Bool(true))) {
         return Err("定位失败".into());
     }
     let city = j.get("city").and_then(|v| v.str()).unwrap_or("未知").to_string();
-    let lat = j.get("lat").and_then(|v| v.f64()).ok_or("缺少纬度")?;
-    let lon = j.get("lon").and_then(|v| v.f64()).ok_or("缺少经度")?;
-    Ok((city, lat, lon))
+    let lat = j.get("latitude").and_then(|v| v.f64()).ok_or("缺少纬度")?;
+    let lon = j.get("longitude").and_then(|v| v.f64()).ok_or("缺少经度")?;
+    checked_location(city, lat, lon)
 }
 
 /// 城市名 → 经纬度
@@ -193,7 +203,7 @@ pub fn geocode(name: &str) -> Result<(String, f64, f64), String> {
             city = format!("{}·{}", city, admin);
         }
     }
-    Ok((city, lat, lon))
+    checked_location(city, lat, lon)
 }
 
 /// 把 IP 定位得到的（通常是英文）城市名换成中文名；坐标偏差过大则放弃
@@ -222,22 +232,25 @@ pub fn fetch(lat: f64, lon: f64, city: &str, fahrenheit: bool) -> Result<Weather
     let body = http_get(&url)?;
     let j = json::parse(&body).ok_or("天气数据解析失败")?;
 
+    let mut wx = parse_weather(&j, city, lat, lon, fahrenheit)?;
+    wx.aqi = fetch_aqi(lat, lon).ok();
+    Ok(wx)
+}
+
+fn parse_weather(j: &Json, city: &str, lat: f64, lon: f64, fahrenheit: bool) -> Result<Weather, String> {
     let cur = j.get("current").ok_or("缺少实时数据")?;
     let current = Current {
-        temp: cur.get("temperature_2m").and_then(|v| v.f64()).unwrap_or(0.0),
-        feels: cur.get("apparent_temperature").and_then(|v| v.f64()).unwrap_or(0.0),
-        humidity: cur.get("relative_humidity_2m").and_then(|v| v.f64()).unwrap_or(0.0),
-        wind: cur.get("wind_speed_10m").and_then(|v| v.f64()).unwrap_or(0.0),
-        code: cur.get("weather_code").and_then(|v| v.f64()).unwrap_or(0.0) as i32,
-        is_day: cur.get("is_day").and_then(|v| v.f64()).unwrap_or(1.0) > 0.5,
+        temp: cur.get("temperature_2m").and_then(|v| v.f64()).ok_or("实时数据缺失")?,
+        feels: cur.get("apparent_temperature").and_then(|v| v.f64()).ok_or("实时数据缺失")?,
+        humidity: cur.get("relative_humidity_2m").and_then(|v| v.f64()).ok_or("实时数据缺失")?,
+        wind: cur.get("wind_speed_10m").and_then(|v| v.f64()).ok_or("实时数据缺失")?,
+        code: cur.get("weather_code").and_then(|v| v.f64()).ok_or("实时数据缺失")? as i32,
+        is_day: cur.get("is_day").and_then(|v| v.f64()).ok_or("实时数据缺失")? > 0.5,
     };
     let now_prefix: String = cur.get("time").and_then(|v| v.str()).unwrap_or("").chars().take(13).collect();
 
     let hourly = j.get("hourly").ok_or("缺少逐小时数据")?;
     let h_times = hourly.get("time").and_then(|v| v.arr()).cloned().unwrap_or_default();
-    let h_temp = hourly.get("temperature_2m").map(|v| v.nums()).unwrap_or_default();
-    let h_code = hourly.get("weather_code").map(|v| v.nums()).unwrap_or_default();
-    let h_day = hourly.get("is_day").map(|v| v.nums()).unwrap_or_default();
 
     let mut start = 0usize;
     for (i, t) in h_times.iter().enumerate() {
@@ -260,17 +273,14 @@ pub fn fetch(lat: f64, lon: f64, city: &str, fahrenheit: bool) -> Result<Weather
             .unwrap_or_default();
         hours.push(Hour {
             label,
-            temp: h_temp.get(i).copied().unwrap_or(0.0),
-            code: h_code.get(i).copied().unwrap_or(0.0) as i32,
-            is_day: h_day.get(i).copied().unwrap_or(1.0) > 0.5,
+            temp: hourly.number_at("temperature_2m", i),
+            code: hourly.number_at("weather_code", i).map(|v| v as i32),
+            is_day: hourly.number_at("is_day", i).map(|v| v > 0.5),
         });
     }
 
     let daily = j.get("daily").ok_or("缺少逐日数据")?;
     let d_time = daily.get("time").and_then(|v| v.arr()).cloned().unwrap_or_default();
-    let d_max = daily.get("temperature_2m_max").map(|v| v.nums()).unwrap_or_default();
-    let d_min = daily.get("temperature_2m_min").map(|v| v.nums()).unwrap_or_default();
-    let d_code = daily.get("weather_code").map(|v| v.nums()).unwrap_or_default();
 
     let mut days = Vec::new();
     for i in 0..d_time.len() {
@@ -279,16 +289,13 @@ pub fn fetch(lat: f64, lon: f64, city: &str, fahrenheit: bool) -> Result<Weather
         }
         days.push(Day {
             label: day_label(d_time[i].str().unwrap_or(""), i),
-            code: d_code.get(i).copied().unwrap_or(0.0) as i32,
-            tmax: d_max.get(i).copied().unwrap_or(0.0),
-            tmin: d_min.get(i).copied().unwrap_or(0.0),
+            code: daily.number_at("weather_code", i).map(|v| v as i32),
+            tmax: daily.number_at("temperature_2m_max", i),
+            tmin: daily.number_at("temperature_2m_min", i),
         });
     }
 
-    // 空气质量（失败则忽略）
-    let aqi = fetch_aqi(lat, lon).ok();
-
-    Ok(Weather { city: city.to_string(), current, hours, days, aqi, fahrenheit })
+    Ok(Weather { lat, lon, city: city.to_string(), current, hours, days, aqi: None, fahrenheit })
 }
 
 fn fetch_aqi(lat: f64, lon: f64) -> Result<f64, String> {
@@ -307,5 +314,25 @@ pub fn temp_str(v: f64) -> String {
     format!("{}°", v.round() as i32)
 }
 
-/// 兼容旧接口：直接解析（保留给调试）
-pub fn _unused(_j: &Json) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_samples_keep_their_time_slots() {
+        let j = json::parse(r#"{
+            "current":{"time":"2026-12-15T02:15","temperature_2m":10,"weather_code":1,
+                "is_day":0,"apparent_temperature":9,"relative_humidity_2m":50,"wind_speed_10m":5},
+            "hourly":{"time":["2026-12-15T01:00","2026-12-15T02:00","2026-12-15T03:00"],
+                "temperature_2m":[10,null,30],"weather_code":[null,2,3],"is_day":[0,0,0]},
+            "daily":{"time":["2026-12-15","2026-12-16"],"temperature_2m_max":[null,21]}
+        }"#).unwrap();
+        let wx = parse_weather(&j, "苏州", 31.3, 120.6, false).unwrap();
+        assert_eq!(wx.hours[0].temp, None);
+        assert_eq!(wx.hours[0].code, Some(2));
+        assert_eq!(wx.hours[1].label, "03时");
+        assert_eq!(wx.hours[1].temp, Some(30.0));
+        assert_eq!(wx.days[0].tmax, None);
+        assert_eq!(wx.days[1].tmax, Some(21.0));
+    }
+}

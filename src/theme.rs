@@ -239,7 +239,7 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
         // 离屏画布：只渲染小组件矩形
         let mut bitmap: *mut std::ffi::c_void = std::ptr::null_mut();
         let screen = GetDC(NULL);
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
                 biWidth: w,
@@ -347,12 +347,8 @@ pub struct Theme {
     pub cloud: u32,
     pub rain: u32,
     pub bolt: u32,
-    pub shadow: u32,
-    pub shadow_alpha: u8,
-    pub shadow_radius: f32,
     pub display_family: &'static str,
     pub body_family: &'static str,
-    pub body_bold: bool,
 }
 
 fn a(a: u8, r: u8, g: u8, b: u8) -> u32 {
@@ -379,7 +375,6 @@ pub fn build_theme(s: &BgStats) -> Theme {
     let white_c = (1.0 + 0.05) / (bg_l + 0.05);
     let dark_c = (bg_l + 0.05) / (0.0106 + 0.05); // 深字 #10141A 的相对亮度
     let dark_bg = white_c >= dark_c;
-    let s = &BgStats { lum: if dark_bg { s.lum.min(0.45) } else { s.lum.max(0.55) }, ..*s };
     // 杂乱度：综合标准差与边缘能量
     let busy = ((s.edge / 0.08) * 0.6 + (s.std / 0.22) * 0.4).clamp(0.0, 1.0);
     let warm = s.r - s.b;
@@ -410,24 +405,12 @@ pub fn build_theme(s: &BgStats) -> Theme {
         (a(255, 222, 128, 0), a(255, 52, 62, 78), a(255, 16, 84, 204), a(255, 198, 110, 0))
     };
 
-    // 背景越杂乱，阴影/光晕越强；背景干净且对比足够时完全不加
-    let contrast = if dark_bg { 1.0 - s.lum } else { s.lum };
-    let need_shadow = busy > 0.22 || contrast < 0.45;
-    let (shadow, shadow_alpha, shadow_radius) = if !need_shadow {
-        (a(0, 0, 0, 0), 0u8, 0.0f32)
-    } else {
-        // 强度克制：1px 左右的柔和描边，避免文字发虚
-        let alpha = (50.0 + 70.0 * busy).clamp(50.0, 120.0) as u8;
-        let radius = 0.8 + 0.6 * busy;
-        if dark_bg { (a(255, 0, 0, 0), alpha, radius) } else { (a(255, 255, 255, 255), alpha, radius) }
-    };
-
     // 字体方案：亮底一律用 Semibold —— 浅色照片上细体笔画太淡，
     // 实测反馈「字体不够明显」；暗底且干净时才用细体保持通透。
-    let (display_family, body_family, body_bold) = if dark_bg && busy < 0.35 {
-        ("Segoe UI Light", "Segoe UI", false)
+    let (display_family, body_family) = if dark_bg && busy < 0.35 {
+        ("Segoe UI Light", "Segoe UI")
     } else {
-        ("Segoe UI Semibold", "Segoe UI Semibold", false)
+        ("Segoe UI Semibold", "Segoe UI Semibold")
     };
 
     Theme {
@@ -441,12 +424,8 @@ pub fn build_theme(s: &BgStats) -> Theme {
         cloud,
         rain,
         bolt,
-        shadow,
-        shadow_alpha,
-        shadow_radius,
         display_family,
         body_family,
-        body_bold,
     }
 }
 
