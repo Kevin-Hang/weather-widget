@@ -17,7 +17,7 @@ use render::{draw_widget, Canvas, BASE_H, BASE_W};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
-use theme::{build_theme, sample, BgStats, Theme};
+use theme::{sample, Frost};
 use weather::{code_to_icon, Icon, Weather};
 
 const WM_APP_DATA: UINT = WM_APP + 1;
@@ -95,8 +95,7 @@ struct App {
     gp: Rc<Gp>,
     hwnd: HWND,
     canvas: Option<Rc<Canvas>>,
-    theme: Theme,
-    stats: BgStats,
+    frost: Rc<Frost>,
     weather: Option<Weather>,
     status: String,
     cfg: config::Config,
@@ -262,18 +261,18 @@ fn present_cached() -> bool {
 }
 
 fn redraw() {
-    let (gp, canvas, theme, weather, status, scale, label, stats) = with_app(|a| {
+    let (gp, canvas, frost, weather, status, scale, label) = with_app(|a| {
         let label = if a.stale && a.weather.is_some() {
             format!("刷新失败 · {}", a.updated)
         } else {
             a.updated.clone()
         };
-        (a.gp.clone(), a.canvas.clone(), a.theme.clone(), a.weather.clone(),
-         a.status.clone(), a.scale, label, a.stats)
+        (a.gp.clone(), a.canvas.clone(), a.frost.clone(), a.weather.clone(),
+         a.status.clone(), a.scale, label)
     });
     if let Some(c) = canvas {
-        draw_widget(&gp, &c, &theme, weather.as_ref(), &status, scale, &label, &stats.rows, &stats.row_sd);
-        c.premultiply();
+        draw_widget(&gp, &c, weather.as_ref(), &status, scale, &label);
+        c.composite(&frost, scale);
         present_cached();
     }
 }
@@ -281,12 +280,8 @@ fn redraw() {
 fn resample_bg() {
     let (x, y, w, h) = geometry();
     let gp = with_app(|a| a.gp.clone());
-    let st = sample(&gp, x, y, w, h);
-    with_app(|a| {
-        a.stats = st;
-        a.theme = build_theme(&st);
-    });
-    dbg(&format!("bg at {x},{y} {w}x{h} lum={:.3} ok={}", st.lum, st.ok));
+    let frost = sample(&gp, x, y, w, h);
+    with_app(|a| a.frost = Rc::new(frost));
 }
 
 fn rebuild_canvas() {
@@ -1188,16 +1183,13 @@ fn main() {
         if smoke && canvas.is_none() {
             std::process::exit(2);
         }
-        let stats = BgStats::default();
-        let theme = build_theme(&stats);
 
         let (tx, rx) = mpsc::channel();
         APP.set(Some(App {
             gp: gp.clone(),
             hwnd: NULL,
             canvas: canvas.map(Rc::new),
-            theme,
-            stats,
+            frost: Rc::new(Frost::default()),
             weather: None,
             status: "正在获取天气…".to_string(),
             cfg,

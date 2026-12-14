@@ -1,140 +1,83 @@
-// 背景采样 + 自适应配色/字体方案。
-// 思路：取小组件所在矩形背后的桌面像素 → 统计亮度、局部对比度（"杂乱度"）与冷暖 → 决定深/浅文字、阴影强度、字重。
 use crate::ffi::*;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct BgStats {
-    pub lum: f32,   // 平均亮度 0..1
-    pub std: f32,   // 亮度标准差
-    pub edge: f32,  // 相邻像素平均亮度差（杂乱度）
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
-    pub ok: bool,
-    /// 逐行**线性相对亮度**（WCAG 口径，0..1），自上而下。
-    /// 组件跨越明暗两区时，单一全局色会让一半文字看不清。
-    pub rows: [f32; ROWS],
-    /// 逐行亮度标准差（线性）。该行明暗混杂程度，越大越需要重描边。
-    pub row_sd: [f32; ROWS],
-}
+// 壁纸缩小到固定网格后做三次盒式模糊。只在壁纸、位置或 DPI 变化时重算。
+const COLS: usize = 48;
+const ROWS: usize = 68;
+type Bgr = [f32; 3];
 
-pub const ROWS: usize = 24;
+pub struct Frost(Vec<Bgr>);
 
-impl Default for BgStats {
+impl Default for Frost {
     fn default() -> Self {
-        BgStats {
-            lum: 0.5,
-            std: 0.1,
-            edge: 0.03,
-            r: 128.0,
-            g: 128.0,
-            b: 128.0,
-            ok: false,
-            rows: [0.5; ROWS],
-            row_sd: [0.0; ROWS],
-        }
+        Self::solid(67, 91, 121)
     }
 }
 
-/// sRGB 8bit → 线性值查表（逐像素都要用，避免 powf）
-fn lin_lut() -> [f32; 256] {
-    let mut t = [0f32; 256];
-    for (i, slot) in t.iter_mut().enumerate() {
-        let c = i as f32 / 255.0;
-        *slot = if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+impl Frost {
+    fn solid(r: u8, g: u8, b: u8) -> Self {
+        Self(vec![[b as f32, g as f32, r as f32]; COLS * ROWS])
     }
-    t
+
+    // 双线性放大，避免在天空等渐变区域看见网格边界。
+    pub fn color(&self, u: f32, v: f32) -> Bgr {
+        let x = (u * COLS as f32 - 0.5).clamp(0.0, (COLS - 1) as f32);
+        let y = (v * ROWS as f32 - 0.5).clamp(0.0, (ROWS - 1) as f32);
+        let x0 = x as usize;
+        let x1 = (x0 + 1).min(COLS - 1);
+        let row = |j: usize| -> Bgr {
+            let a: Bgr = self.0[j * COLS + x0];
+            let b = self.0[j * COLS + x1];
+            std::array::from_fn(|k| a[k] + (b[k] - a[k]) * x.fract())
+        };
+        let a = row(y as usize);
+        let b = row((y as usize + 1).min(ROWS - 1));
+        std::array::from_fn(|k| a[k] + (b[k] - a[k]) * y.fract())
+    }
 }
 
-unsafe fn compute(bits: *const u8, w: i32, h: i32) -> BgStats {
-    let mut s = BgStats {
-        lum: 0.0,
-        std: 0.0,
-        edge: 0.0,
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        ok: true,
-        rows: [0.0; ROWS],
-        row_sd: [0.0; ROWS],
-    };
-    if bits.is_null() || w <= 0 || h <= 0 {
-        return BgStats::default();
-    }
-    let lut = lin_lut();
-    let mut row_sum = [0f32; ROWS];
-    let mut row_sum2 = [0f32; ROWS];
-    let mut row_n = [0f32; ROWS];
-    let mut n = 0f32;
-    let mut sum = 0f32;
-    let mut sum2 = 0f32;
-    let mut edge_sum = 0f32;
-    let mut edge_n = 0f32;
-    let mut max_channel = 0u8;
-    let step = 2i32;
-    let mut y = 0;
-    while y < h {
-        let mut x = 0;
-        while x < w {
-            let p = bits.add(((y * w + x) * 4) as usize);
-            let b = *p;
-            let g = *p.add(1);
-            let r = *p.add(2);
-            max_channel = max_channel.max(r).max(g).max(b);
-            let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
-            sum += lum;
-            sum2 += lum * lum;
-            // 逐行统计走线性空间：文字对比度必须按 WCAG 线性亮度算，
-            // 用 gamma 空间平均值会系统性误判深/浅底。
-            let rl = 0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize];
-            let ri = ((y as f32 / h as f32) * ROWS as f32) as usize;
-            let ri = ri.min(ROWS - 1);
-            row_sum[ri] += rl;
-            row_sum2[ri] += rl * rl;
-            row_n[ri] += 1.0;
-            s.r += r as f32;
-            s.g += g as f32;
-            s.b += b as f32;
-            n += 1.0;
-            if x + step < w {
-                let p2 = bits.add(((y * w + x + step) * 4) as usize);
-                let lum2 = (0.2126 * *p2.add(2) as f32 + 0.7152 * *p2.add(1) as f32 + 0.0722 * *p2 as f32) / 255.0;
-                edge_sum += (lum - lum2).abs();
-                edge_n += 1.0;
+fn blur(pixels: &[u8], w: usize, h: usize) -> Frost {
+    let mut cells = vec![[0.0; 3]; COLS * ROWS];
+    let mut count = vec![0u32; cells.len()];
+    for (y, row) in pixels.chunks_exact(w * 4).enumerate() {
+        for (x, px) in row.chunks_exact(4).enumerate() {
+            let i = (y * ROWS / h) * COLS + x * COLS / w;
+            count[i] += 1;
+            for k in 0..3 {
+                cells[i][k] += px[k] as f32;
             }
-            x += step;
-        }
-        y += step;
-    }
-    if n < 1.0 {
-        return BgStats::default();
-    }
-    s.lum = sum / n;
-    let var = (sum2 / n) - s.lum * s.lum;
-    s.std = var.max(0.0).sqrt();
-    s.edge = if edge_n > 0.0 { edge_sum / edge_n } else { 0.0 };
-    s.r /= n;
-    s.g /= n;
-    s.b /= n;
-    let global_rl = rel_lum(s.r, s.g, s.b);
-    for i in 0..ROWS {
-        if row_n[i] > 0.0 {
-            let m = row_sum[i] / row_n[i];
-            s.rows[i] = m;
-            s.row_sd[i] = ((row_sum2[i] / row_n[i]) - m * m).max(0.0).sqrt();
-        } else {
-            s.rows[i] = global_rl;
-            s.row_sd[i] = 0.0;
         }
     }
-    if max_channel == 0 {
-        s.ok = false; // 桌面 DC 取到空白
+    for (cell, n) in cells.iter_mut().zip(count) {
+        for c in cell {
+            *c /= n.max(1) as f32;
+        }
     }
-    s
+    let mut tmp = vec![[0.0; 3]; cells.len()];
+    for _ in 0..3 {
+        for (stride, length) in [(1, COLS), (COLS, ROWS)] {
+            for (i, out) in tmp.iter_mut().enumerate() {
+                let pos = (i / stride) % length;
+                let lo = pos.saturating_sub(2);
+                let hi = (pos + 2).min(length - 1);
+                let start = i - pos * stride;
+                for (k, channel) in out.iter_mut().enumerate() {
+                    *channel = (lo..=hi).map(|j| cells[start + j * stride][k]).sum::<f32>()
+                        / (hi - lo + 1) as f32;
+                }
+            }
+            std::mem::swap(&mut tmp, &mut cells);
+        }
+    }
+    Frost(cells)
+}
+
+unsafe fn compute(bits: *const u8, w: i32, h: i32) -> Frost {
+    let pixels = std::slice::from_raw_parts(bits, w as usize * h as usize * 4);
+    blur(pixels, w as usize, h as usize)
 }
 
 /// 读取注册表字符串值（HKCU\Control Panel\Desktop）
@@ -185,18 +128,25 @@ unsafe fn wall_info() -> Option<Wall> {
     if path.is_empty() {
         return None;
     }
-    let style = reg_str("WallpaperStyle").and_then(|v| v.parse::<i32>().ok()).unwrap_or(10);
+    let style = if reg_str("TileWallpaper").as_deref() == Some("1") {
+        1
+    } else {
+        reg_str("WallpaperStyle").and_then(|v| v.parse::<i32>().ok()).unwrap_or(10)
+    };
     Some(Wall { path, style })
 }
 
 /// 采样小组件所在矩形背后的**桌面背景（壁纸）**。
 /// 直接加载系统壁纸图片并按当前显示器的实际铺放方式渲染到离屏画布，
 /// 全程不读取任何窗口/屏幕 DC —— 压在上面的应用窗口完全不影响配色判定。
-pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStats {
+pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> Frost {
+    if w <= 0 || h <= 0 {
+        return Frost::default();
+    }
     unsafe {
         let (load, gw, gh, draw) = match (gp.load_image_from_file, gp.get_image_width, gp.get_image_height, gp.draw_image_rect_i) {
             (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
-            _ => return BgStats::default(),
+            _ => return Frost::default(),
         };
 
         let wall = match wall_info() {
@@ -205,19 +155,7 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
                 // 无壁纸：纯色桌面
                 let c = GetSysColor(COLOR_DESKTOP);
                 let (r, g, b) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
-                let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
-                let rl = rel_lum(r as f32, g as f32, b as f32);
-                return BgStats {
-                    lum,
-                    std: 0.0,
-                    edge: 0.0,
-                    r: r as f32,
-                    g: g as f32,
-                    b: b as f32,
-                    ok: true,
-                    rows: [rl; ROWS],
-                    row_sd: [0.0; ROWS],
-                };
+                return Frost::solid(r as u8, g as u8, b as u8);
             }
         };
 
@@ -225,7 +163,7 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
         let mut img: *mut std::ffi::c_void = std::ptr::null_mut();
         if load(file.as_ptr(), &mut img) != 0 || img.is_null() {
             crate::dbg(&format!("wallpaper load failed: {}", wall.path));
-            return BgStats::default();
+            return Frost::default();
         }
         let mut iw: i32 = 0;
         let mut ih: i32 = 0;
@@ -233,7 +171,7 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
         gh(img, &mut ih);
         if iw <= 0 || ih <= 0 {
             (gp.dispose_image)(img);
-            return BgStats::default();
+            return Frost::default();
         }
 
         // 离屏画布：只渲染小组件矩形
@@ -260,21 +198,21 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
         ReleaseDC(NULL, screen);
         if dib.is_null() || dib_bits.is_null() {
             (gp.dispose_image)(img);
-            return BgStats::default();
+            return Frost::default();
         }
         let bits = dib_bits as *mut u8;
         let st2 = (gp.create_bitmap_from_scan0)(w, h, w * 4, crate::gdiplus::PIXEL_FORMAT_32BPP_ARGB, bits, &mut bitmap);
         if st2 != 0 || bitmap.is_null() {
             DeleteObject(dib);
             (gp.dispose_image)(img);
-            return BgStats::default();
+            return Frost::default();
         }
         let mut g: *mut std::ffi::c_void = std::ptr::null_mut();
         if (gp.get_image_graphics_context)(bitmap, &mut g) != 0 || g.is_null() {
             (gp.dispose_image)(bitmap);
             DeleteObject(dib);
             (gp.dispose_image)(img);
-            return BgStats::default();
+            return Frost::default();
         }
         // 桌面底色（壁纸未铺满时的留边）
         let dc = GetSysColor(COLOR_DESKTOP);
@@ -287,7 +225,13 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
         if GetMonitorInfoW(mon, &mut mi) == 0 {
             mi.rcMonitor = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         }
-        let mr = mi.rcMonitor;
+        let mr = if wall.style == 22 {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            RECT { left, top, right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+        } else {
+            mi.rcMonitor
+        };
         let mw = (mr.right - mr.left) as f32;
         let mh = (mr.bottom - mr.top) as f32;
         let (fw, fh) = (iw as f32, ih as f32);
@@ -312,9 +256,9 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
 
         if wall.style == 1 {
             // 平铺：铺满小组件矩形所需的全部瓦片
-            let mut ty = dy;
+            let mut ty = dy + ((y as f32 - dy) / fh).floor() * fh;
             while ty < (y + h) as f32 {
-                let mut tx = dx;
+                let mut tx = dx + ((x as f32 - dx) / fw).floor() * fw;
                 while tx < (x + w) as f32 {
                     draw(g, img, (tx - x as f32).round() as i32, (ty - y as f32).round() as i32, iw, ih);
                     tx += fw;
@@ -327,126 +271,34 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
 
         (gp.delete_graphics)(g);
         (gp.dispose_image)(bitmap);
-        let stats = compute(bits, w, h);
+        let frost = compute(bits, w, h);
         DeleteObject(dib);
         (gp.dispose_image)(img);
-        crate::dbg(&format!("wallpaper style={} {}x{} -> lum={:.3} std={:.3} edge={:.3} ok={}", wall.style, iw, ih, stats.lum, stats.std, stats.edge, stats.ok));
-        stats
+        frost
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Theme {
-    pub dark_bg: bool,
-    pub busy: f32,
-    pub text: u32,
-    pub sub: u32,
-    pub dim: u32,
-    pub accent: u32,
-    pub sun: u32,
-    pub cloud: u32,
-    pub rain: u32,
-    pub bolt: u32,
-    pub display_family: &'static str,
-    pub body_family: &'static str,
+pub fn families_for(text: &str) -> &'static [&'static str] {
+    if text.chars().any(|c| (c as u32) > 0x2E80) {
+        &["Microsoft YaHei UI", "Microsoft YaHei"]
+    } else {
+        &["Segoe UI Semibold", "Segoe UI"]
+    }
 }
 
-fn a(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    crate::gdiplus::argb(a, r, g, b)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// sRGB 相对亮度（WCAG 2.x 定义），用于计算真实对比度
-pub fn rel_lum(r: f32, g: f32, b: f32) -> f32 {
-    fn ch(v: f32) -> f32 {
-        let c = v / 255.0;
-        if c <= 0.03928 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+    #[test]
+    fn frost_softens_edges_but_keeps_distant_colors() {
+        let mut pixels = vec![0u8; COLS * ROWS * 4];
+        for row in pixels.chunks_exact_mut(COLS * 4) {
+            row[COLS * 2..].fill(255);
         }
+        let glass = blur(&pixels, COLS, ROWS);
+        assert_eq!(glass.color(0.0, 0.0), [0.0; 3]);
+        assert_eq!(glass.color(1.0, 1.0), [255.0; 3]);
+        assert!((glass.color(0.5, 0.5)[0] - 127.5).abs() < 1.0);
     }
-    0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
-}
-
-pub fn build_theme(s: &BgStats) -> Theme {
-    // 深/浅文字按「与背景的真实对比度」择优，而不是固定亮度阈值：
-    // 白字 vs 深字，谁的 WCAG 对比度高就用谁（饱和暗色背景不再误判）
-    let bg_l = rel_lum(s.r, s.g, s.b);
-    let white_c = (1.0 + 0.05) / (bg_l + 0.05);
-    let dark_c = (bg_l + 0.05) / (0.0106 + 0.05); // 深字 #10141A 的相对亮度
-    let dark_bg = white_c >= dark_c;
-    // 杂乱度：综合标准差与边缘能量
-    let busy = ((s.edge / 0.08) * 0.6 + (s.std / 0.22) * 0.4).clamp(0.0, 1.0);
-    let warm = s.r - s.b;
-    let cool = s.b - s.r;
-
-    // 墨色全部用不透明色，层次靠灰度而不是 alpha ——
-    // 半透明墨色叠在照片上等于直接削对比度，实测反馈「字不够明显」。
-    let (text, sub, dim) = if dark_bg {
-        (a(255, 255, 255, 255), a(255, 226, 232, 240), a(150, 255, 255, 255))
-    } else {
-        (a(255, 6, 8, 12), a(255, 26, 32, 42), a(140, 6, 8, 12))
-    };
-
-    let accent = if warm > 12.0 {
-        if dark_bg { a(255, 122, 208, 255) } else { a(255, 0, 86, 190) }
-    } else if cool > 12.0 {
-        if dark_bg { a(255, 255, 198, 108) } else { a(255, 190, 84, 0) }
-    } else if dark_bg {
-        a(255, 140, 184, 250)
-    } else {
-        a(255, 0, 74, 190)
-    };
-
-    let (sun, cloud, rain, bolt) = if dark_bg {
-        (a(255, 255, 200, 64), a(245, 255, 255, 255), a(255, 130, 186, 255), a(255, 255, 214, 82))
-    } else {
-        // 亮底：图标用高饱和深色，在浅色天空/墙面上才立得住
-        (a(255, 222, 128, 0), a(255, 52, 62, 78), a(255, 16, 84, 204), a(255, 198, 110, 0))
-    };
-
-    // 字体方案：亮底一律用 Semibold —— 浅色照片上细体笔画太淡，
-    // 实测反馈「字体不够明显」；暗底且干净时才用细体保持通透。
-    let (display_family, body_family) = if dark_bg && busy < 0.35 {
-        ("Segoe UI Light", "Segoe UI")
-    } else {
-        ("Segoe UI Semibold", "Segoe UI Semibold")
-    };
-
-    Theme {
-        dark_bg,
-        busy,
-        text,
-        sub,
-        dim,
-        accent,
-        sun,
-        cloud,
-        rain,
-        bolt,
-        display_family,
-        body_family,
-    }
-}
-
-/// 中文文本用微软雅黑（Segoe UI 无中文字形），英文/数字用 Segoe UI 变体
-pub fn families_for(preferred: &str, cjk: bool) -> Vec<&'static str> {
-    if cjk {
-        match preferred {
-            "Segoe UI Light" | "Segoe UI Semilight" => vec!["Microsoft YaHei UI Light", "Microsoft YaHei UI", "Microsoft YaHei"],
-            "Segoe UI Semibold" => vec!["Microsoft YaHei UI", "Microsoft YaHei"],
-            _ => vec!["Microsoft YaHei UI", "Microsoft YaHei"],
-        }
-    } else {
-        match preferred {
-            "Segoe UI Light" => vec!["Segoe UI Light", "Segoe UI"],
-            "Segoe UI Semilight" => vec!["Segoe UI Semilight", "Segoe UI"],
-            "Segoe UI Semibold" => vec!["Segoe UI Semibold", "Segoe UI"],
-            _ => vec!["Segoe UI", "Segoe UI Variable Text", "Tahoma"],
-        }
-    }
-}
-
-pub fn has_cjk(s: &str) -> bool {
-    s.chars().any(|c| (c as u32) > 0x2E80)
 }

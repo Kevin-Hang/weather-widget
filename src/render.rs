@@ -1,7 +1,7 @@
 // 画布（32bpp 预乘 DIB + 分层窗口）与 MSN 风格布局绘制。
 use crate::ffi::*;
 use crate::gdiplus::*;
-use crate::theme::{families_for, has_cjk, rel_lum, Theme};
+use crate::theme::{families_for, Frost};
 use crate::weather::{aqi_text, code_to_icon, code_to_text, temp_str, Icon, Weather};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -89,20 +89,35 @@ impl Canvas {
         unsafe { (gp.graphics_clear)(self.graphics, 0) };
     }
 
-    /// 每次绘制后仅预乘一次，层级变化和拖动直接复用像素。
-    pub fn premultiply(&self) {
-        unsafe {
-            let n = (self.w * self.h) as usize;
-            let p = self.bits;
-            for i in 0..n {
-                let px = p.add(i * 4);
-                let al = *px.add(3) as u32;
-                if al == 255 {
-                    continue;
+    /// 前景为直通 ARGB。底板最后合成，月牙图标的透明缺口不会挖穿玻璃。
+    pub fn composite(&self, frost: &Frost, scale: f32) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h * 4) };
+        let radius = 23.0 * scale;
+        let inset = 5.0 * scale;
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        for (y, row) in pixels.chunks_exact_mut(w * 4).enumerate() {
+            let v = (y as f32 + 0.5) / h as f32;
+            let dy = (y as f32 + 0.5 - cy).abs() - cy + inset + radius;
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let u = (x as f32 + 0.5) / w as f32;
+                let dx = (x as f32 + 0.5 - cx).abs() - cx + inset + radius;
+                // 圆角矩形的有符号距离，边缘保留一个物理像素的抗锯齿。
+                let d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
+                    + dx.max(dy).min(0.0) - radius;
+                let mask = (0.5 - d).clamp(0.0, 1.0);
+                let shadow = (1.0 - d.max(0.0) / inset).max(0.0).powi(2) * 0.24;
+                let rim = (0.5 + d + scale).clamp(0.0, 1.0) * (0.32 - 0.18 * v);
+                let bg = frost.color(u, v);
+                let glass = glass_color(bg, u, v);
+                let fg = p[3] as f32 / 255.0;
+                let a = mask * (fg + (1.0 - fg) * GLASS_ALPHA) + (1.0 - mask) * shadow;
+                for k in 0..3 {
+                    let tint = glass[k] + (255.0 - glass[k]) * rim;
+                    let premul = p[k] as f32 * fg + tint * (1.0 - fg) * GLASS_ALPHA;
+                    p[k] = (premul * mask).round() as u8;
                 }
-                *px = ((*px as u32 * al) / 255) as u8;
-                *px.add(1) = ((*px.add(1) as u32 * al) / 255) as u8;
-                *px.add(2) = ((*px.add(2) as u32 * al) / 255) as u8;
+                p[3] = (a * 255.0).round() as u8;
             }
         }
     }
@@ -136,117 +151,36 @@ impl Drop for Canvas {
     }
 }
 
-pub struct Ctx<'a> {
-    pub gp: &'a Gp,
-    pub g: *mut c_void,
-    pub theme: &'a Theme,
-    pub s: f32,
-    /// 逐行线性相对亮度（0..1），按 BASE_H 等分。空表示只有全局主题。
-    pub rows: &'a [f32],
-    /// 逐行亮度标准差（线性）。空表示未知。
-    pub row_sd: &'a [f32],
+// 让底板随壁纸保留色调；亮天空要比暗山谷多压一点亮度。
+fn glass_color(bg: [f32; 3], u: f32, v: f32) -> [f32; 3] {
+    let peak = bg[0].max(bg[1]).max(bg[2]);
+    let weight = 0.50_f32.min(0.17 + 19.0 / peak.max(1.0));
+    let light = 10.0 * (1.0 - v) * (1.0 - u);
+    std::array::from_fn(|k| bg[k] * weight + [36.0, 21.0, 8.0][k] + light)
 }
 
-/// WCAG 对比度：L1 为较亮者，L2 为较暗者
-fn contrast(l1: f32, l2: f32) -> f32 {
-    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
+const TEXT: u32 = 0xFFFF_FFFF;
+const SUB: u32 = 0xFFEA_F2FF;
+const GLASS_ALPHA: f32 = 0.91;
+
+struct Ctx<'a> {
+    gp: &'a Gp,
+    g: *mut c_void,
+    s: f32,
 }
 
-/// 目标对比度：正文 4.5:1，大字号（≥24px 或 ≥19px 粗体）3:1
-fn target_contrast(size: f32, bold: bool) -> f32 {
-    if size >= 24.0 || (bold && size >= 19.0) {
-        3.0
-    } else {
-        4.5
-    }
-}
-
-impl<'a> Ctx<'a> {
+impl Ctx<'_> {
     fn px(&self, v: f32) -> f32 {
         v * self.s
     }
 
-    /// 取 y 所在行的背景线性亮度；没有逐行数据时回退到全局主题亮度。
-    fn row_lum(&self, y: f32) -> f32 {
-        if self.rows.is_empty() {
-            return if self.theme.dark_bg { 0.06 } else { 0.42 };
-        }
-        let idx = ((y / self.px(BASE_H as f32)) * self.rows.len() as f32) as usize;
-        self.rows[idx.min(self.rows.len() - 1)]
-    }
-
-    /// 该行明暗混杂程度 0..1（标准差归一化）。越高说明该行背景越花，描边要越重。
-    fn row_busy(&self, y: f32) -> f32 {
-        if self.row_sd.is_empty() {
-            return self.theme.busy;
-        }
-        let idx = ((y / self.px(BASE_H as f32)) * self.row_sd.len() as f32) as usize;
-        let sd = self.row_sd[idx.min(self.row_sd.len() - 1)];
-        (sd / 0.16).clamp(0.0, 1.0)
-    }
-
-    /// 按所在行背景重写前景色：先按原色算对比度，不达标就沿「白↔深」方向推到达标。
-    /// 不做二值翻转 —— 翻转会把整行统一成纯白/纯黑，丢掉主题色的层次。
-    fn adapt(&self, y: f32, color: u32, size: f32, bold: bool) -> u32 {
-        let a = (color >> 24) & 0xFF;
-        let r = (color >> 16) & 0xFF;
-        let g = (color >> 8) & 0xFF;
-        let b = color & 0xFF;
-        let bg = self.row_lum(y);
-        let ink_l = rel_lum(r as f32, g as f32, b as f32);
-        let need = target_contrast(size, bold);
-        let cur = contrast(ink_l, bg);
-        // 已达标且不是过淡的半透明色：原样保留
-        if cur >= need && a >= 150 {
-            return color;
-        }
-        // 往哪个方向推取决于背景：亮底往深推，暗底往白推
-        let to_white = bg < 0.18;
-        let (tr, tg, tb) = if to_white { (255u32, 255u32, 255u32) } else { (0u32, 0u32, 0u32) };
-        // 二分/步进找到刚好达标的混合比例，保留原色相
-        let mut best = (tr, tg, tb);
-        for step in 1..=8 {
-            let t = step as f32 / 8.0;
-            let nr = (r as f32 + (tr as f32 - r as f32) * t).round() as u32;
-            let ng = (g as f32 + (tg as f32 - g as f32) * t).round() as u32;
-            let nb = (b as f32 + (tb as f32 - b as f32) * t).round() as u32;
-            best = (nr, ng, nb);
-            if contrast(rel_lum(nr as f32, ng as f32, nb as f32), bg) >= need {
-                break;
-            }
-        }
-        // 透明度一律拉满：半透明墨色在照片背景上等于直接降低对比度，
-        // 层次感改由字号/字重/灰度承担，不再靠 alpha。
-        let na = a.max(240);
-        (na << 24) | (best.0 << 16) | (best.1 << 8) | best.2
-    }
-
-    /// 该行文字用的描边色与强度。
-    ///
-    /// 亮底**一律不加描边**：白色光晕会把深色笔画「泡」进亮背景里，
-    /// 视觉上反而更糊（实测反馈「带白色边框的字看不清」）。
-    /// 墨色本身已由 `adapt` 保证 WCAG 对比度，不需要再靠描边补。
-    /// 暗底 + 亮字则始终带深色描边 —— 亮背景上白字没有深边压不住。
-    fn row_shadow(&self, y: f32) -> (u32, u8, f32) {
-        let bg = self.row_lum(y);
-        if bg >= 0.18 {
-            return (0, 0, 0.0); // 亮底：不描边
-        }
-        let busy = self.row_busy(y);
-        let alpha = (130.0 + 90.0 * busy).clamp(130.0, 220.0) as u8;
-        let radius = (1.2 + 1.0 * busy).max(1.2);
-        (0xFF00_0000, alpha, radius)
-    }
-
-    /// 绘制带自适应阴影/光晕的文字。x 为左/中/右锚点，y 为顶部。
-    pub fn text(&self, s: &str, x: f32, y: f32, size: f32, color: u32, align: i32, bold: bool, family: &str) {
+    fn text(&self, s: &str, x: f32, y: f32, size: f32, color: u32, align: i32, bold: bool) {
         if s.is_empty() {
             return;
         }
         let gp = self.gp;
-        let fams = families_for(family, has_cjk(s));
-        let font = gp.font(&fams, self.px(size), bold);
+        let fams = families_for(s);
+        let font = gp.font(fams, self.px(size), bold);
         let w = self.px(600.0);
         let h = self.px(size * 1.7);
         let rx = match align {
@@ -255,34 +189,6 @@ impl<'a> Ctx<'a> {
             _ => x,
         };
         let rect = RectF { X: rx, Y: y, Width: w, Height: h };
-        // 用文字视觉中线取样，避免顶部/底部落在不同行导致选色跳变
-        let yc = y + h * 0.42;
-        let color = self.adapt(yc, color, size, bold);
-        let (shadow_rgb, shadow_alpha, shadow_radius) = self.row_shadow(yc);
-
-        if shadow_alpha > 0 {
-            let r = self.px(shadow_radius);
-            // 多份叠加会累积不透明度，单份取 1/3 让光晕保持柔和
-            let per = (shadow_alpha / 3).max(18);
-            let sc = (shadow_rgb & 0x00FF_FFFF) | ((per as u32) << 24);
-            let brush = gp.solid(sc);
-            let offs: [(f32, f32); 8] = [
-                (1.0, 0.0),
-                (-1.0, 0.0),
-                (0.0, 1.0),
-                (0.0, -1.0),
-                (0.7, 0.7),
-                (-0.7, 0.7),
-                (0.7, -0.7),
-                (-0.7, -0.7),
-            ];
-            for (dx, dy) in offs {
-                let sr = RectF { X: rect.X + dx * r, Y: rect.Y + dy * r, ..rect };
-                gp.draw_text(self.g, s, sr, &font, &brush, align, ALIGN_NEAR);
-            }
-            free_brush(gp, brush);
-        }
-
         let brush = gp.solid(color);
         gp.draw_text(self.g, s, rect, &font, &brush, align, ALIGN_NEAR);
         free_brush(gp, brush);
@@ -296,10 +202,49 @@ impl<'a> Ctx<'a> {
 
     fn divider(&self, y: f32) {
         let h = (1.0 * self.s).max(1.0);
-        self.fill_rect(self.px(22.0), y, self.px((BASE_W - 44) as f32), h, self.theme.dim);
+        self.fill_rect(self.px(22.0), y, self.px((BASE_W - 44) as f32), h, 0x44FF_FFFF);
     }
 
-    // ---------- 天气图标（纯矢量，无外部资源） ----------
+    fn range_bar(&self, y: f32, low: f32, high: f32) {
+        // 各日使用相同刻度；最短保留一个圆点。
+        let start = self.px(163.0);
+        let len = self.px(128.0);
+        let y = y + self.px(16.0);
+        let width = self.px(4.5);
+        let track = self.gp.pen(0x35FF_FFFF, width);
+        unsafe { (self.gp.draw_line)(self.g, track.raw, start, y, start + len, y) };
+        free_pen(self.gp, track);
+
+        let x = start + len * low;
+        let span = (len * (high - low)).max(width);
+        let left = (x - width / 2.0).min(start + len - span + width / 2.0);
+        let rect = RectF { X: left, Y: y - width / 2.0, Width: span, Height: width };
+        let brush = self.gp.line_brush(rect, 0xFF78_D8FF, 0xFFFF_D17C, GRADIENT_HORIZONTAL);
+        let path = self.gp.path();
+        path.arc(left, rect.Y, width, width, 90.0, 180.0)
+            .arc(left + span - width, rect.Y, width, width, 270.0, 180.0).close();
+        unsafe { (self.gp.fill_path)(self.g, brush.raw, path.raw) };
+        free_brush(self.gp, brush);
+    }
+
+    fn fitted(&self, text: &str, size: f32, bold: bool, width: f32) -> String {
+        let fams = families_for(text);
+        let font = self.gp.font(fams, self.px(size), bold);
+        let fits = |s: &str| self.gp.measure(self.g, s, &font, self.px(800.0), self.px(size * 2.0)).0 <= self.px(width);
+        if fits(text) {
+            return text.to_owned();
+        }
+        let mut short = text.chars().take(32).collect::<String>();
+        while short.pop().is_some() {
+            let candidate = format!("{short}…");
+            if fits(&candidate) {
+                return candidate;
+            }
+        }
+        "…".to_owned()
+    }
+
+    // 天气图标（纯矢量，无外部资源）
     fn sun(&self, cx: f32, cy: f32, size: f32, color: u32) {
         let gp = self.gp;
         let r = size * 0.26;
@@ -395,11 +340,9 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn icon(&self, kind: Icon, cx: f32, cy: f32, size: f32) {
-        let t = self.theme;
-        // 图标按所在行背景重算：对比度不达标就沿白/深方向推，保留色相
-        let cloud = self.adapt(cy, t.cloud, 24.0, false);
-        let sun = self.adapt(cy, t.sun, 24.0, false);
-        let rain = self.adapt(cy, t.rain, 24.0, false);
+        let cloud = 0xFFF1_F7FF;
+        let sun = 0xFFFF_CC56;
+        let rain = 0xFF72_D7FF;
         match kind {
             Icon::ClearDay => self.sun(cx, cy, size, sun),
             Icon::ClearNight => self.moon(cx, cy, size, cloud),
@@ -434,8 +377,8 @@ impl<'a> Ctx<'a> {
                 self.drops(cx, cy, size, cloud, true);
             }
             Icon::Thunder => {
-                self.cloud(cx, cy - size * 0.16, size * 0.92, size * 0.62, cloud);
-                self.bolt(cx, cy - size * 0.02, size, self.adapt(cy, t.bolt, 24.0, false));
+                self.cloud(cx, cy - size * 0.11, size * 0.92, size * 0.62, cloud);
+                self.bolt(cx, cy - size * 0.045, size * 0.81, sun);
             }
         }
     }
@@ -445,52 +388,44 @@ impl<'a> Ctx<'a> {
 pub fn draw_widget(
     gp: &Gp,
     canvas: &Canvas,
-    theme: &Theme,
     weather: Option<&Weather>,
     status: &str,
     scale: f32,
     now_label: &str,
-    rows: &[f32],
-    row_sd: &[f32],
 ) {
-    let ctx = Ctx { gp, g: canvas.graphics, theme, s: scale, rows, row_sd };
+    let ctx = Ctx { gp, g: canvas.graphics, s: scale };
     canvas.clear(gp);
 
-    // 极低不透明度的底：让整块区域可点击/可拖动，同时视觉上完全透明
-    ctx.fill_rect(0.0, 0.0, ctx.px(BASE_W as f32), ctx.px(BASE_H as f32), argb(1, 0, 0, 0));
-
-    let w = weather;
     let pad = ctx.px(22.0);
     let right = ctx.px((BASE_W - 22) as f32);
 
     // 顶部：城市 + 更新时间
-    let city = w.map(|x| x.city.as_str()).unwrap_or("天气");
-    ctx.text(city, pad, ctx.px(14.0), 18.0, theme.text, ALIGN_NEAR, true, theme.body_family);
-    ctx.text(now_label, right, ctx.px(19.0), 13.0, theme.sub, ALIGN_FAR, false, theme.body_family);
+    let city = weather.map(|x| x.city.as_str()).unwrap_or("天气");
+    let label_font = gp.font(families_for(now_label), ctx.px(13.0), false);
+    let label_width = gp.measure(ctx.g, now_label, &label_font, ctx.px(328.0), ctx.px(24.0)).0;
+    let city_width = 316.0 - label_width / scale;
+    let city = ctx.fitted(city, 19.0, true, city_width);
+    ctx.text(&city, pad, ctx.px(18.0), 19.0, TEXT, ALIGN_NEAR, true);
+    ctx.text(now_label, right, ctx.px(23.0), 13.0, SUB, ALIGN_FAR, false);
 
-    if w.is_none() {
-        ctx.text(status, ctx.px(BASE_W as f32 / 2.0), ctx.px(200.0), 16.0, theme.sub, ALIGN_CENTER, false, theme.body_family);
+    let Some(wx) = weather else {
+        let message = ctx.fitted(status, 16.0, false, 322.0);
+        ctx.text(&message, ctx.px(BASE_W as f32 / 2.0), ctx.px(240.0), 16.0, SUB, ALIGN_CENTER, false);
         return;
-    }
-    let wx = w.unwrap();
+    };
 
-    // 当前天气
     let cur = &wx.current;
     let kind = code_to_icon(cur.code, cur.is_day);
-    ctx.icon(kind, ctx.px(62.0), ctx.px(94.0), ctx.px(88.0));
-    ctx.text(&temp_str(cur.temp), ctx.px(124.0), ctx.px(34.0), 60.0, theme.text, ALIGN_NEAR, false, theme.display_family);
-    ctx.text(code_to_text(cur.code), ctx.px(126.0), ctx.px(110.0), 16.0, theme.sub, ALIGN_NEAR, false, theme.body_family);
+    ctx.icon(kind, ctx.px(293.0), ctx.px(91.0), ctx.px(83.0));
+    ctx.text(&temp_str(cur.temp), ctx.px(16.0), ctx.px(39.0), 68.0, TEXT, ALIGN_NEAR, false);
 
     let forecast_temp = |t: Option<f64>| t.map(temp_str).unwrap_or_else(|| "--".into());
-    let hi = wx.days.first().and_then(|d| d.tmax);
-    let lo = wx.days.first().and_then(|d| d.tmin);
-    let line = format!(
-        "体感 {}   最高 {}   最低 {}",
-        temp_str(cur.feels),
-        forecast_temp(hi),
-        forecast_temp(lo)
-    );
-    ctx.text(&line, pad, ctx.px(148.0), 14.0, theme.sub, ALIGN_NEAR, false, theme.body_family);
+    let hi = forecast_temp(wx.days.first().and_then(|d| d.tmax));
+    let lo = forecast_temp(wx.days.first().and_then(|d| d.tmin));
+    let condition = code_to_text(cur.code);
+    let details = format!("体感 {}    ↑ {}   ↓ {}", temp_str(cur.feels), hi, lo);
+    ctx.text(condition, pad, ctx.px(134.0), 17.0, TEXT, ALIGN_NEAR, true);
+    ctx.text(&details, right, ctx.px(136.0), 14.0, SUB, ALIGN_FAR, false);
 
     ctx.divider(ctx.px(176.0));
 
@@ -499,36 +434,65 @@ pub fn draw_widget(
     let col_w = ctx.px((BASE_W - 44) as f32) / cols;
     for (i, h) in wx.hours.iter().enumerate() {
         let cx = pad + col_w * (i as f32 + 0.5);
-        ctx.text(&h.label, cx, ctx.px(188.0), 13.0, theme.sub, ALIGN_CENTER, false, theme.body_family);
+        ctx.text(&h.label, cx, ctx.px(188.0), 13.0, SUB, ALIGN_CENTER, false);
         if let (Some(code), Some(day)) = (h.code, h.is_day) {
             ctx.icon(code_to_icon(code, day), cx, ctx.px(228.0), ctx.px(30.0));
         }
-        ctx.text(&forecast_temp(h.temp), cx, ctx.px(250.0), 15.0, theme.text, ALIGN_CENTER, false, theme.body_family);
+        ctx.text(&forecast_temp(h.temp), cx, ctx.px(250.0), 15.0, TEXT, ALIGN_CENTER, false);
     }
 
     ctx.divider(ctx.px(284.0));
 
     // 逐日
+    let bounds = wx.days.iter().filter_map(|d| d.tmin.zip(d.tmax))
+        .filter(|(lo, hi)| lo <= hi)
+        .reduce(|(a, b), (lo, hi)| (a.min(lo), b.max(hi)));
     for (i, d) in wx.days.iter().enumerate() {
-        let y = ctx.px(296.0 + i as f32 * 36.0);
-        ctx.text(&d.label, pad, y + ctx.px(5.0), 15.0, theme.text, ALIGN_NEAR, true, theme.body_family);
+        let y = ctx.px(293.0 + i as f32 * 34.0);
+        ctx.text(&d.label, pad, y + ctx.px(5.0), 15.0, TEXT, ALIGN_NEAR, i == 0);
         if let Some(code) = d.code {
-            ctx.icon(code_to_icon(code, true), ctx.px(106.0), y + ctx.px(16.0), ctx.px(26.0));
+            ctx.icon(code_to_icon(code, true), ctx.px(90.0), y + ctx.px(16.0), ctx.px(26.0));
         }
-        ctx.text(&forecast_temp(d.tmin), ctx.px(276.0), y + ctx.px(5.0), 15.0, theme.sub, ALIGN_FAR, false, theme.body_family);
-        ctx.text(&forecast_temp(d.tmax), right, y + ctx.px(5.0), 15.0, theme.text, ALIGN_FAR, true, theme.body_family);
+        if let (Some((min, max)), Some(lo), Some(hi)) = (bounds, d.tmin, d.tmax) {
+            if hi >= lo {
+                let fraction = |t| if max > min { ((t - min) / (max - min)) as f32 } else { 0.5 };
+                ctx.range_bar(y, fraction(lo), fraction(hi));
+            }
+        }
+        ctx.text(&forecast_temp(d.tmin), ctx.px(148.0), y + ctx.px(5.0), 15.0, SUB, ALIGN_FAR, false);
+        ctx.text(&forecast_temp(d.tmax), right, y + ctx.px(5.0), 15.0, TEXT, ALIGN_FAR, true);
     }
 
-    ctx.divider(ctx.px(470.0));
+    ctx.divider(ctx.px(461.0));
 
-    // 底部指标
+    // 标签和值分行，三位数风速和较长的空气质量描述也有独立空间。
     let wind_unit = if wx.fahrenheit { "mph" } else { "km/h" };
-    let fy = ctx.px(482.0);
-    ctx.text(&format!("湿度 {}%", cur.humidity.round() as i32), pad, fy, 14.0, theme.sub, ALIGN_NEAR, true, theme.body_family);
-    ctx.text(&format!("风 {} {}", cur.wind.round() as i32, wind_unit), ctx.px(BASE_W as f32 / 2.0), fy, 14.0, theme.sub, ALIGN_CENTER, true, theme.body_family);
+    let humidity = format!("{}%", cur.humidity.round() as i32);
+    let wind = format!("{} {}", cur.wind.round() as i32, wind_unit);
     let aqi = match wx.aqi {
-        Some(v) => format!("空气 {} {}", aqi_text(v), v.round() as i32),
-        None => "空气 --".to_string(),
+        Some(v) => format!("{} {}", aqi_text(v), v.round() as i32),
+        None => "--".to_string(),
     };
-    ctx.text(&aqi, right, fy, 14.0, theme.accent, ALIGN_FAR, true, theme.body_family);
+    for (x, label, value) in [(71.0, "湿度", humidity), (180.0, "风速", wind), (294.0, "空气质量", aqi)] {
+        ctx.text(label, ctx.px(x), ctx.px(469.0), 12.0, SUB, ALIGN_CENTER, false);
+        ctx.text(&value, ctx.px(x), ctx.px(486.0), 14.0, TEXT, ALIGN_CENTER, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_text_is_legible_on_brightest_glass() {
+        fn luminance(bgr: [f32; 3]) -> f32 {
+            let [b, g, r] = bgr.map(|v| ((v / 255.0 + 0.055) / 1.055).powf(2.4));
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let glass = glass_color([255.0; 3], 0.0, 0.0);
+        let bg = glass.map(|v| (v * GLASS_ALPHA).round() + 255.0 - (255.0 * GLASS_ALPHA).round());
+        let [b, g, r, _] = SUB.to_le_bytes();
+        let ink = luminance([b as f32, g as f32, r as f32]);
+        assert!((ink + 0.05) / (luminance(bg) + 0.05) >= 4.5);
+    }
 }
