@@ -15,19 +15,60 @@ pub struct BgStats {
     pub g: f32,
     pub b: f32,
     pub ok: bool,
+    /// 逐行**线性相对亮度**（WCAG 口径，0..1），自上而下。
+    /// 组件跨越明暗两区时，单一全局色会让一半文字看不清。
+    pub rows: [f32; ROWS],
+    /// 逐行亮度标准差（线性）。该行明暗混杂程度，越大越需要重描边。
+    pub row_sd: [f32; ROWS],
 }
+
+pub const ROWS: usize = 24;
 
 impl Default for BgStats {
     fn default() -> Self {
-        BgStats { lum: 0.5, std: 0.1, edge: 0.03, r: 128.0, g: 128.0, b: 128.0, ok: false }
+        BgStats {
+            lum: 0.5,
+            std: 0.1,
+            edge: 0.03,
+            r: 128.0,
+            g: 128.0,
+            b: 128.0,
+            ok: false,
+            rows: [0.5; ROWS],
+            row_sd: [0.0; ROWS],
+        }
     }
 }
 
+/// sRGB 8bit → 线性值查表（逐像素都要用，避免 powf）
+fn lin_lut() -> [f32; 256] {
+    let mut t = [0f32; 256];
+    for (i, slot) in t.iter_mut().enumerate() {
+        let c = i as f32 / 255.0;
+        *slot = if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    }
+    t
+}
+
 unsafe fn compute(bits: *const u8, w: i32, h: i32) -> BgStats {
-    let mut s = BgStats { lum: 0.0, std: 0.0, edge: 0.0, r: 0.0, g: 0.0, b: 0.0, ok: true };
+    let mut s = BgStats {
+        lum: 0.0,
+        std: 0.0,
+        edge: 0.0,
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        ok: true,
+        rows: [0.0; ROWS],
+        row_sd: [0.0; ROWS],
+    };
     if bits.is_null() || w <= 0 || h <= 0 {
         return BgStats::default();
     }
+    let lut = lin_lut();
+    let mut row_sum = [0f32; ROWS];
+    let mut row_sum2 = [0f32; ROWS];
+    let mut row_n = [0f32; ROWS];
     let mut n = 0f32;
     let mut sum = 0f32;
     let mut sum2 = 0f32;
@@ -47,6 +88,14 @@ unsafe fn compute(bits: *const u8, w: i32, h: i32) -> BgStats {
             let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
             sum += lum;
             sum2 += lum * lum;
+            // 逐行统计走线性空间：文字对比度必须按 WCAG 线性亮度算，
+            // 用 gamma 空间平均值会系统性误判深/浅底。
+            let rl = 0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize];
+            let ri = ((y as f32 / h as f32) * ROWS as f32) as usize;
+            let ri = ri.min(ROWS - 1);
+            row_sum[ri] += rl;
+            row_sum2[ri] += rl * rl;
+            row_n[ri] += 1.0;
             s.r += r as f32;
             s.g += g as f32;
             s.b += b as f32;
@@ -71,6 +120,17 @@ unsafe fn compute(bits: *const u8, w: i32, h: i32) -> BgStats {
     s.r /= n;
     s.g /= n;
     s.b /= n;
+    let global_rl = rel_lum(s.r, s.g, s.b);
+    for i in 0..ROWS {
+        if row_n[i] > 0.0 {
+            let m = row_sum[i] / row_n[i];
+            s.rows[i] = m;
+            s.row_sd[i] = ((row_sum2[i] / row_n[i]) - m * m).max(0.0).sqrt();
+        } else {
+            s.rows[i] = global_rl;
+            s.row_sd[i] = 0.0;
+        }
+    }
     if max_channel == 0 {
         s.ok = false; // 桌面 DC 取到空白
     }
@@ -145,7 +205,19 @@ pub fn sample(gp: &crate::gdiplus::Gp, x: i32, y: i32, w: i32, h: i32) -> BgStat
                 // 无壁纸：纯色桌面
                 let c = GetSysColor(COLOR_DESKTOP);
                 let (r, g, b) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
-                return BgStats { lum: (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0, std: 0.0, edge: 0.0, r: r as f32, g: g as f32, b: b as f32, ok: true };
+                let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
+                let rl = rel_lum(r as f32, g as f32, b as f32);
+                return BgStats {
+                    lum,
+                    std: 0.0,
+                    edge: 0.0,
+                    r: r as f32,
+                    g: g as f32,
+                    b: b as f32,
+                    ok: true,
+                    rows: [rl; ROWS],
+                    row_sd: [0.0; ROWS],
+                };
             }
         };
 
@@ -288,7 +360,7 @@ fn a(a: u8, r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// sRGB 相对亮度（WCAG 2.x 定义），用于计算真实对比度
-fn rel_lum(r: f32, g: f32, b: f32) -> f32 {
+pub fn rel_lum(r: f32, g: f32, b: f32) -> f32 {
     fn ch(v: f32) -> f32 {
         let c = v / 255.0;
         if c <= 0.03928 {
@@ -313,26 +385,29 @@ pub fn build_theme(s: &BgStats) -> Theme {
     let warm = s.r - s.b;
     let cool = s.b - s.r;
 
+    // 墨色全部用不透明色，层次靠灰度而不是 alpha ——
+    // 半透明墨色叠在照片上等于直接削对比度，实测反馈「字不够明显」。
     let (text, sub, dim) = if dark_bg {
-        (a(255, 255, 255, 255), a(205, 255, 255, 255), a(115, 255, 255, 255))
+        (a(255, 255, 255, 255), a(255, 226, 232, 240), a(150, 255, 255, 255))
     } else {
-        (a(255, 16, 20, 26), a(200, 16, 20, 26), a(105, 16, 20, 26))
+        (a(255, 6, 8, 12), a(255, 26, 32, 42), a(140, 6, 8, 12))
     };
 
     let accent = if warm > 12.0 {
-        if dark_bg { a(255, 122, 208, 255) } else { a(255, 10, 104, 200) }
+        if dark_bg { a(255, 122, 208, 255) } else { a(255, 0, 86, 190) }
     } else if cool > 12.0 {
-        if dark_bg { a(255, 255, 198, 108) } else { a(255, 176, 92, 0) }
+        if dark_bg { a(255, 255, 198, 108) } else { a(255, 190, 84, 0) }
     } else if dark_bg {
         a(255, 140, 184, 250)
     } else {
-        a(255, 26, 86, 196)
+        a(255, 0, 74, 190)
     };
 
     let (sun, cloud, rain, bolt) = if dark_bg {
-        (a(255, 255, 200, 64), a(235, 255, 255, 255), a(255, 130, 186, 255), a(255, 255, 214, 82))
+        (a(255, 255, 200, 64), a(245, 255, 255, 255), a(255, 130, 186, 255), a(255, 255, 214, 82))
     } else {
-        (a(255, 232, 158, 0), a(225, 92, 102, 114), a(255, 40, 108, 216), a(255, 214, 138, 0))
+        // 亮底：图标用高饱和深色，在浅色天空/墙面上才立得住
+        (a(255, 222, 128, 0), a(255, 52, 62, 78), a(255, 16, 84, 204), a(255, 198, 110, 0))
     };
 
     // 背景越杂乱，阴影/光晕越强；背景干净且对比足够时完全不加
@@ -347,13 +422,10 @@ pub fn build_theme(s: &BgStats) -> Theme {
         if dark_bg { (a(255, 0, 0, 0), alpha, radius) } else { (a(255, 255, 255, 255), alpha, radius) }
     };
 
-    // 字体方案：暗且干净 → 细体更通透；杂乱或浅底 → 加粗提升可读性
+    // 字体方案：亮底一律用 Semibold —— 浅色照片上细体笔画太淡，
+    // 实测反馈「字体不够明显」；暗底且干净时才用细体保持通透。
     let (display_family, body_family, body_bold) = if dark_bg && busy < 0.35 {
         ("Segoe UI Light", "Segoe UI", false)
-    } else if dark_bg {
-        ("Segoe UI Semibold", "Segoe UI Semibold", false)
-    } else if busy < 0.35 {
-        ("Segoe UI Semilight", "Segoe UI", false)
     } else {
         ("Segoe UI Semibold", "Segoe UI Semibold", false)
     };

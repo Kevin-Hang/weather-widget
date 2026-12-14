@@ -68,6 +68,11 @@ static mut LAST_ANCHOR: HWND = NULL;
 static mut LAST_Z_TICK: DWORD = 0;
 static mut WIN_EVENT_HOOK: HANDLE = NULL;
 static mut FORCE_ABOVE: HWND = NULL;
+static mut TOPMOST_ON: bool = false;
+/// 期望层级与当前层级不一致时，连续多少个 tick 才真正切换（防 Win+D 动画瞬态）
+static mut LAYER_STREAK: u32 = 0;
+/// 层级重申计数器：即使状态没变，也每隔若干 tick 重新摆一次位置（自愈）
+static mut LAYER_TICK: u32 = 0;
 static mut LAST_COVER: HWND = NULL;
 static mut SHOT_N: u32 = 0;
 static mut LAST_STATE_KEY: u32 = u32::MAX;
@@ -219,7 +224,7 @@ unsafe fn redraw() {
     let a = app();
     if let Some(c) = &a.canvas {
         let label = now_label();
-        draw_widget(&a.gp, c, &a.theme, a.weather.as_ref(), &a.status, a.scale, &label);
+        draw_widget(&a.gp, c, &a.theme, a.weather.as_ref(), &a.status, a.scale, &label, &a.stats.rows, &a.stats.row_sd);
         c.present(a.hwnd, a.x, a.y);
     }
 }
@@ -227,9 +232,15 @@ unsafe fn redraw() {
 unsafe fn resample_bg() {
     let a = app();
     let (w, h) = size_px(a);
+    // a.x / a.y 与 w / h 同为物理像素（进程是 Per-Monitor-Aware-V2，
+    // GetCursorPos / GetWindowRect / SM_CXSCREEN 都返回物理值），无需再乘缩放。
     let st = sample(&a.gp, a.x, a.y, w, h);
     a.stats = st;
     a.theme = build_theme(&st);
+    let rs: Vec<String> = st.rows.iter().map(|v| format!("{:.3}", v)).collect();
+    let sds: Vec<String> = st.row_sd.iter().map(|v| format!("{:.3}", v)).collect();
+    dbg(&format!("rows[{}] at {},{} {}x{}", rs.join(" "), a.x, a.y, w, h));
+    dbg(&format!("sd  [{}]", sds.join(" ")));
 }
 
 unsafe fn rebuild_canvas() {
@@ -387,6 +398,12 @@ unsafe extern "system" fn scan_z(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// 做法：先找到**最低的非桌面窗口**（Z 序最靠下的应用/Shell 窗口），
 /// 它以下的所有窗口必然都是桌面层 —— 取其中最高者作锚点，小组件插在它正上方：
 /// 盖过壁纸/图标/背板，同时必然低于任何应用窗口。
+/// 直接定位 Progman（桌面根窗口）。用它兜底：见 `desktop_anchor` 的说明。
+unsafe fn progman_hwnd() -> HWND {
+    let cls = w("Progman");
+    FindWindowExW(NULL, NULL, cls.as_ptr(), std::ptr::null())
+}
+
 unsafe fn desktop_anchor(self_hwnd: HWND) -> HWND {
     let mut scan = ZScan { self_hwnd, list: Vec::with_capacity(64) };
     EnumWindows(Some(scan_z), &mut scan as *mut ZScan as LPARAM);
@@ -402,7 +419,18 @@ unsafe fn desktop_anchor(self_hwnd: HWND) -> HWND {
             break;
         }
     }
-    let anchor = if split < list.len() { list[split] } else { NULL };
+    let mut anchor = if split < list.len() { list[split] } else { NULL };
+
+    if anchor.is_null() {
+        // 兜底：Z 序最底端压着非桌面窗口（搜狗输入法 SoPY_Status、NVIDIA 覆盖层等）时，
+        // 上面的算法会得出 split==len → anchor=NULL，于是「显示桌面」后组件再也抬不回来。
+        // 直接贴到 Progman 正上方：Progman 之下是壁纸，之上是所有应用窗口，
+        // 组件夹在中间既不被壁纸吃掉、也不会盖住任何应用。
+        let p = progman_hwnd();
+        if !p.is_null() && p != self_hwnd {
+            anchor = p;
+        }
+    }
 
     unsafe {
         if anchor != LAST_ANCHOR {
@@ -490,6 +518,11 @@ unsafe fn covered_by(self_hwnd: HWND) -> HWND {
 
 unsafe fn apply_desktop_layer() {
     let a = app();
+    if TOPMOST_ON {
+        // 已置顶（桌面露出）时不要动 Z 序，否则会把组件从置顶位置拉回 Progman 之下，
+        // 表现为「显示桌面后组件闪一下又消失」。
+        return;
+    }
     let anchor = if !FORCE_ABOVE.is_null() { FORCE_ABOVE } else { desktop_anchor(a.hwnd) };
     if anchor.is_null() {
         // 找不到安全锚点时**保持现状**。此前退回 HWND_BOTTOM 会把窗口压到壁纸层以下，
@@ -568,11 +601,18 @@ unsafe fn z_self_check() -> (bool, String, HWND) {
 ///
 /// 「返回桌面」会让资源管理器把 Progman 抬到最上面并持续维持，单次 SetWindowPos 会被立刻压回去，
 /// 所以必须高频重申（50ms）。
+///
+/// 注意 guard 上限：本机 Z 序里有 500+ 个窗口（输入法 / 截图工具等大量不可见窗口），
+/// 组件与 Progman 之间可能隔着 200+ 个窗口。原先 64 步的上限会在走到 Progman 之前就放弃，
+/// 表现为「点显示桌面后组件消失、手动最小化才出现」。这里放到 2048 并在找到桌面层后立即停止。
 unsafe fn raise_above_desktop(self_hwnd: HWND) -> bool {
+    if TOPMOST_ON {
+        return false; // 已置顶，无需再抬
+    }
     let mut top: HWND = NULL;
     let mut h = GetWindow(self_hwnd, GW_HWNDPREV);
     let mut guard = 0;
-    while !h.is_null() && guard < 64 {
+    while !h.is_null() && guard < 2048 {
         guard += 1;
         let blocks = IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) && !is_empty_rect(h);
         if blocks {
@@ -592,6 +632,140 @@ unsafe fn raise_above_desktop(self_hwnd: HWND) -> bool {
     true
 }
 
+/// 自己上方是否存在「会遮挡」的桌面层窗口（Progman / WorkerW 等）。
+///
+/// 「显示桌面」（Win+D / 点右下角）会把 Progman 从 Z 序底端直接抬到很靠上的位置，
+/// 中间隔着几百个不可见窗口，且中间可能夹着全屏透明覆盖层（如 NVIDIA CEF-OSC-WIDGET）。
+/// 这时 `raise_above_desktop` 会在第一个非桌面覆盖层处 break 而放弃，
+/// 必须改走「桌面锚点」路径：直接插到 Progman 正上方 —— 仍然低于其上方的所有应用窗口。
+unsafe fn desktop_above(self_hwnd: HWND) -> bool {
+    let a = app();
+    let (w, h) = size_px(a);
+    let (ax0, ay0, ax1, ay1) = (a.x, a.y, a.x + w, a.y + h);
+    let mut cur = GetWindow(self_hwnd, GW_HWNDPREV);
+    let mut guard = 0;
+    while !cur.is_null() && guard < 2048 {
+        guard += 1;
+        if IsWindowVisible(cur) != 0
+            && IsIconic(cur) == 0
+            && !is_cloaked(cur)
+            && !is_empty_rect(cur)
+            && is_desktop_class(&class_of(cur))
+        {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(cur, &mut r) != 0 {
+                if r.left < ax1 && r.right > ax0 && r.top < ay1 && r.bottom > ay0 {
+                    return true;
+                }
+            }
+        }
+        cur = GetWindow(cur, GW_HWNDPREV);
+    }
+    false
+}
+
+/// 覆盖层类名：全屏但视觉透明/点击穿透，不真正遮挡组件。
+///
+/// `CEF-OSC-WIDGET`（NVIDIA GeForce Overlay）实测 rect 覆盖整个屏幕，
+/// 若按矩形相交判定会永远认为「组件被盖住」，导致置顶永远不生效。
+fn is_overlay_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "CEF-OSC-WIDGET" // NVIDIA GeForce Overlay / ShadowPlay
+    )
+}
+
+/// 找出所有**真正盖住组件**的应用窗口，按 Z 序自顶向下返回。
+///
+/// 判定必须看矩形是否相交：任务栏 Shell_TrayWnd、
+/// 截图/同步工具的 15x15 占位窗口等虽然常驻在 Z 序上方，但根本不覆盖组件区域。
+///
+/// **必须扫整个 Z 序而不是只扫自己上方**：置顶后组件排在所有窗口之上，
+/// 新打开的应用窗口会落在组件**下方**，只看上方会漏判，
+/// 表现为「置顶后组件反过来盖住新开的窗口」。
+///
+/// 不用 `WindowFromPoint`：逐像素透明的分层窗口命中测试不可靠（会穿透到 Progman）。
+unsafe fn covering_windows(self_hwnd: HWND) -> Vec<HWND> {
+    let a = app();
+    let (w, h) = size_px(a);
+    let (ax0, ay0, ax1, ay1) = (a.x, a.y, a.x + w, a.y + h);
+
+    let mut scan = ZScan { self_hwnd, list: Vec::with_capacity(96) };
+    EnumWindows(Some(scan_z), &mut scan as *mut ZScan as LPARAM);
+
+    let mut out = Vec::new();
+    for cur in scan.list {
+        let c = class_of(cur);
+        if is_desktop_class(&c) || is_overlay_class(&c) {
+            continue;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(cur, &mut r) != 0
+            && r.left < ax1 && r.right > ax0 && r.top < ay1 && r.bottom > ay0
+        {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+unsafe fn app_covers_self(self_hwnd: HWND) -> bool {
+    !covering_windows(self_hwnd).is_empty()
+}
+
+/// 层级策略（每 50ms 跑一次，**幂等 + 自愈**）。
+///
+/// 旧实现靠扫描 Z 序猜「桌面锚点」来摆位置，Win+D 期间 Explorer 会把 Progman 抬到顶，
+/// 锚点会算到壁纸层以下 —— 这就是「连续几次 Win+D 后组件偶尔消失」的根因。
+/// 同时旧实现只在状态翻转时动作一次，一旦摆错就再也没有人纠正。
+///
+/// 新策略完全确定，不依赖锚点猜测：
+/// - 没有任何应用窗口盖住组件 → **置顶**（必然可见，盖过被抬起的 Progman）。
+/// - 有应用窗口盖住 → 取消置顶，并把自己插到**最底下那个遮挡窗口的正下方**
+///   （必然被所有应用盖住，但一定在壁纸之上，不会消失）。
+///
+/// 加迟滞：期望状态与当前状态不一致时要连续 3 个 tick（150ms）才切换，
+/// 过滤 Win+D 最小化/恢复动画期间的瞬态误判。
+/// 加自愈：即使状态没变，每 4 个 tick（200ms）也重新摆一次位置。
+unsafe fn apply_show_desktop_layer(self_hwnd: HWND) {
+    let covers = covering_windows(self_hwnd);
+    let covered = !covers.is_empty();
+    let want_top = !covered;
+    LAYER_TICK = LAYER_TICK.wrapping_add(1);
+
+    if want_top == TOPMOST_ON {
+        LAYER_STREAK = 0;
+        // 状态已对：低频重申，防别的窗口把组件挤下去
+        if LAYER_TICK % 4 != 0 {
+            return;
+        }
+    } else {
+        LAYER_STREAK = LAYER_STREAK.saturating_add(1);
+        if LAYER_STREAK < 3 {
+            return; // 瞬态，等它稳定
+        }
+        LAYER_STREAK = 0;
+        TOPMOST_ON = want_top;
+        dbg(&format!(
+            "layer -> {} (covers={})",
+            if want_top { "TOPMOST" } else { "BELOW_APPS" },
+            covers.len()
+        ));
+    }
+
+    if TOPMOST_ON {
+        SetWindowPos(self_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        // 插到最底下那个遮挡窗口的正下方：必然被所有应用盖住，且一定在壁纸之上
+        if let Some(&lowest) = covers.last() {
+            FORCE_ABOVE = NULL;
+            SetWindowPos(self_hwnd, lowest, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    // 分层窗口在 Z 序变动后内容会丢失，必须立刻重推画面
+    redraw();
+}
+
 /// 从自己往下看：在遇到桌面层之前是否先撞见应用窗口 —— 是则说明自己跑到应用上面去了，需要降回去
 unsafe fn app_below_before_desktop(self_hwnd: HWND) -> bool {
     let mut h = GetWindow(self_hwnd, GW_HWNDNEXT);
@@ -609,33 +783,25 @@ unsafe fn app_below_before_desktop(self_hwnd: HWND) -> bool {
 
 unsafe fn self_check(verbose: bool) {
     let a = app();
-    let mut restored = false;
     if IsIconic(a.hwnd) != 0 {
         dbg("self ICONIC（被最小化）-> SW_SHOWNORMAL");
         ShowWindow(a.hwnd, SW_SHOWNORMAL);
-        restored = true;
     } else if IsWindowVisible(a.hwnd) == 0 {
         dbg("self HIDDEN -> SW_SHOW");
         ShowWindow(a.hwnd, SW_SHOW);
-        restored = true;
     }
 
-    let raised = raise_above_desktop(a.hwnd);
-    let above_app = app_below_before_desktop(a.hwnd);
-
-    // 只在状态变化时写日志，避免每秒刷一行
-    let key = (raised as u32)
-        | ((above_app as u32) << 1)
-        | ((IsIconic(a.hwnd) != 0) as u32) << 2
-        | ((IsWindowVisible(a.hwnd) == 0) as u32) << 3
-        | (is_cloaked(a.hwnd) as u32) << 4;
-    if verbose && key != LAST_STATE_KEY {
-        LAST_STATE_KEY = key;
-        let (_, status, _) = z_self_check();
-        dbg(&format!("state {status} raised={raised} above_app={above_app}"));
-    }
+    apply_show_desktop_layer(a.hwnd);
 
     if verbose {
+        // 只在状态变化时写日志，避免每秒刷一行
+        let key = (TOPMOST_ON as u32) | ((IsWindowVisible(a.hwnd) == 0) as u32) << 1;
+        if key != LAST_STATE_KEY {
+            LAST_STATE_KEY = key;
+            let (_, status, _) = z_self_check();
+            dbg(&format!("state {status} topmost={TOPMOST_ON}"));
+        }
+
         // 诊断：每 tick 截图（环形覆盖，保留最近 40 张）
         if let Ok(dir) = std::env::var("WEATHER_WIDGET_SHOTS") {
             let (w, h) = size_px(a);
@@ -648,14 +814,6 @@ unsafe fn self_check(verbose: bool) {
             }
         }
     }
-
-    if !raised && above_app {
-        // 跑到应用窗口上面去了 → 降回桌面锚点
-        FORCE_ABOVE = NULL;
-        apply_desktop_layer();
-    }
-    let _ = restored;
-    // 重新推送一次分层内容，防止 DWM 在层级变动后丢内容
     redraw();
 }
 
@@ -1028,16 +1186,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
         WM_WINDOWPOSCHANGING => {
-            // 始终压在桌面层：任何把小组件提到应用窗口之上的请求都改回桌面锚点
-            let p = &mut *(lparam as *mut WINDOWPOS);
-            let anchor = if !FORCE_ABOVE.is_null() { FORCE_ABOVE } else { desktop_anchor(hwnd) };
-            if anchor.is_null() {
-                // 没有安全锚点：不动 Z 序，避免被压到壁纸下面
-                p.flags |= SWP_NOZORDER;
-            } else {
-                p.hwndInsertAfter = anchor;
-                p.flags &= !SWP_NOZORDER;
-            }
+            // 层级完全由 IDT_ZFAST（50ms）统一裁决，这里不再改写 Z 序 ——
+            // 旧实现在这里把 hwndInsertAfter 改回「桌面锚点」，而锚点靠扫 Z 序猜，
+            // Win+D 期间会算到壁纸层以下，正是「组件偶尔消失」的根因。
             0
         }
         WM_APP_Z => {
@@ -1128,18 +1279,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             match wparam {
                 IDT_CLOCK => redraw(),
                 IDT_BG => {
-                    apply_desktop_layer();
                     resample_bg();
                     redraw();
                 }
                 IDT_Z => self_check(true),
                 IDT_ZFAST => {
-                    // 50ms 高频：只做「被桌面层压住 → 抬上去」这一件事
+                    // 50ms 高频：层级唯一裁决点（幂等 + 迟滞 + 自愈，见 apply_show_desktop_layer）
                     let a = app();
-                    if !raise_above_desktop(a.hwnd) && app_below_before_desktop(a.hwnd) {
-                        FORCE_ABOVE = NULL;
-                        apply_desktop_layer();
-                    }
+                    apply_show_desktop_layer(a.hwnd);
+                    // 分层窗口（UpdateLayeredWindow）在 DWM 合成变化后可能丢内容，
+                    // 50ms 重推一次成本可接受，换来「任何时刻都不空白」。
+                    redraw();
                 }
                 IDT_FETCH => spawn_fetch(),
                 _ => {}

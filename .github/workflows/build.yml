@@ -22,14 +22,12 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
 
-      # windows-latest 自带 MinGW；缺失时补装（.cargo/config.toml 固定用 gnu target）
-      - name: Ensure MinGW linker
-        shell: pwsh
-        run: |
-          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            choco install mingw -y --no-progress
-            "$env:ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          }
+      # 不要用 choco 装 MinGW。
+      # .cargo/config.toml 里 link-self-contained=yes 已经让 rustc 使用工具链自带的
+      # MinGW（lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained）。再往 PATH 里塞一份
+      # choco 的 mingw 会让链接器混用两套 CRT/目标文件，产出的 exe 启动即栈溢出
+      # （v1.1.0 发布版异常码 0xC00000FD，无进程、无托盘图标）。
+      # 本地只用 rustup 自带 MinGW 构建则完全正常。
 
       - name: Build
         run: cargo build --release
@@ -40,6 +38,21 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/x86_64-pc-windows-gnu/release/weather-widget.exe dist/weather-widget-windows-x64.exe
           Get-Item dist/weather-widget-windows-x64.exe | Select-Object Name, Length
+
+      # 冒烟测试：启动后必须存活若干秒。
+      # v1.1.0 的「启动即栈溢出」正是构建产物问题，编译期和打包期都发现不了，
+      # 只有真正跑起来才会暴露 —— 这一步能在发布前拦住它。
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist/weather-widget-windows-x64.exe -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) {
+            Write-Error "组件启动后退出，退出码 0x{0:X8}" -f $p.ExitCode
+            exit 1
+          }
+          Write-Host "组件存活 10 秒，PID $($p.Id)"
+          Stop-Process -Id $p.Id -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

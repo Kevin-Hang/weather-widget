@@ -1,7 +1,7 @@
 // 画布（32bpp 预乘 DIB + 分层窗口）与 MSN 风格布局绘制。
 use crate::ffi::*;
 use crate::gdiplus::*;
-use crate::theme::{families_for, has_cjk, Theme};
+use crate::theme::{families_for, has_cjk, rel_lum, Theme};
 use crate::weather::{aqi_text, code_to_icon, code_to_text, temp_str, Icon, Weather};
 use std::ffi::c_void;
 
@@ -123,11 +123,102 @@ pub struct Ctx<'a> {
     pub g: *mut c_void,
     pub theme: &'a Theme,
     pub s: f32,
+    /// 逐行线性相对亮度（0..1），按 BASE_H 等分。空表示只有全局主题。
+    pub rows: &'a [f32],
+    /// 逐行亮度标准差（线性）。空表示未知。
+    pub row_sd: &'a [f32],
+}
+
+/// WCAG 对比度：L1 为较亮者，L2 为较暗者
+fn contrast(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// 目标对比度：正文 4.5:1，大字号（≥24px 或 ≥19px 粗体）3:1
+fn target_contrast(size: f32, bold: bool) -> f32 {
+    if size >= 24.0 || (bold && size >= 19.0) {
+        3.0
+    } else {
+        4.5
+    }
 }
 
 impl<'a> Ctx<'a> {
     fn px(&self, v: f32) -> f32 {
         v * self.s
+    }
+
+    /// 取 y 所在行的背景线性亮度；没有逐行数据时回退到全局主题亮度。
+    fn row_lum(&self, y: f32) -> f32 {
+        if self.rows.is_empty() {
+            return if self.theme.dark_bg { 0.06 } else { 0.42 };
+        }
+        let idx = ((y / self.px(BASE_H as f32)) * self.rows.len() as f32) as usize;
+        self.rows[idx.min(self.rows.len() - 1)]
+    }
+
+    /// 该行明暗混杂程度 0..1（标准差归一化）。越高说明该行背景越花，描边要越重。
+    fn row_busy(&self, y: f32) -> f32 {
+        if self.row_sd.is_empty() {
+            return self.theme.busy;
+        }
+        let idx = ((y / self.px(BASE_H as f32)) * self.row_sd.len() as f32) as usize;
+        let sd = self.row_sd[idx.min(self.row_sd.len() - 1)];
+        (sd / 0.16).clamp(0.0, 1.0)
+    }
+
+    /// 按所在行背景重写前景色：先按原色算对比度，不达标就沿「白↔深」方向推到达标。
+    /// 不做二值翻转 —— 翻转会把整行统一成纯白/纯黑，丢掉主题色的层次。
+    fn adapt(&self, y: f32, color: u32, size: f32, bold: bool) -> u32 {
+        let a = (color >> 24) & 0xFF;
+        let r = (color >> 16) & 0xFF;
+        let g = (color >> 8) & 0xFF;
+        let b = color & 0xFF;
+        let bg = self.row_lum(y);
+        let ink_l = rel_lum(r as f32, g as f32, b as f32);
+        let need = target_contrast(size, bold);
+        let cur = contrast(ink_l, bg);
+        // 已达标且不是过淡的半透明色：原样保留
+        if cur >= need && a >= 150 {
+            return color;
+        }
+        // 往哪个方向推取决于背景：亮底往深推，暗底往白推
+        let to_white = bg < 0.18;
+        let (tr, tg, tb) = if to_white { (255u32, 255u32, 255u32) } else { (0u32, 0u32, 0u32) };
+        // 二分/步进找到刚好达标的混合比例，保留原色相
+        let mut best = (tr, tg, tb);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            let nr = (r as f32 + (tr as f32 - r as f32) * t).round() as u32;
+            let ng = (g as f32 + (tg as f32 - g as f32) * t).round() as u32;
+            let nb = (b as f32 + (tb as f32 - b as f32) * t).round() as u32;
+            best = (nr, ng, nb);
+            if contrast(rel_lum(nr as f32, ng as f32, nb as f32), bg) >= need {
+                break;
+            }
+        }
+        // 透明度一律拉满：半透明墨色在照片背景上等于直接降低对比度，
+        // 层次感改由字号/字重/灰度承担，不再靠 alpha。
+        let na = a.max(240);
+        (na << 24) | (best.0 << 16) | (best.1 << 8) | best.2
+    }
+
+    /// 该行文字用的描边色与强度。
+    ///
+    /// 亮底**一律不加描边**：白色光晕会把深色笔画「泡」进亮背景里，
+    /// 视觉上反而更糊（实测反馈「带白色边框的字看不清」）。
+    /// 墨色本身已由 `adapt` 保证 WCAG 对比度，不需要再靠描边补。
+    /// 暗底 + 亮字则始终带深色描边 —— 亮背景上白字没有深边压不住。
+    fn row_shadow(&self, y: f32) -> (u32, u8, f32) {
+        let bg = self.row_lum(y);
+        if bg >= 0.18 {
+            return (0, 0, 0.0); // 亮底：不描边
+        }
+        let busy = self.row_busy(y);
+        let alpha = (130.0 + 90.0 * busy).clamp(130.0, 220.0) as u8;
+        let radius = (1.2 + 1.0 * busy).max(1.2);
+        (0xFF00_0000, alpha, radius)
     }
 
     /// 绘制带自适应阴影/光晕的文字。x 为左/中/右锚点，y 为顶部。
@@ -146,12 +237,16 @@ impl<'a> Ctx<'a> {
             _ => x,
         };
         let rect = RectF { X: rx, Y: y, Width: w, Height: h };
+        // 用文字视觉中线取样，避免顶部/底部落在不同行导致选色跳变
+        let yc = y + h * 0.42;
+        let color = self.adapt(yc, color, size, bold);
+        let (shadow_rgb, shadow_alpha, shadow_radius) = self.row_shadow(yc);
 
-        if self.theme.shadow_alpha > 0 {
-            let r = self.px(self.theme.shadow_radius);
+        if shadow_alpha > 0 {
+            let r = self.px(shadow_radius);
             // 多份叠加会累积不透明度，单份取 1/3 让光晕保持柔和
-            let per = (self.theme.shadow_alpha / 3).max(18);
-            let sc = (self.theme.shadow & 0x00FF_FFFF) | ((per as u32) << 24);
+            let per = (shadow_alpha / 3).max(18);
+            let sc = (shadow_rgb & 0x00FF_FFFF) | ((per as u32) << 24);
             let brush = gp.solid(sc);
             let offs: [(f32, f32); 8] = [
                 (1.0, 0.0),
@@ -283,20 +378,24 @@ impl<'a> Ctx<'a> {
 
     pub fn icon(&self, kind: Icon, cx: f32, cy: f32, size: f32) {
         let t = self.theme;
+        // 图标按所在行背景重算：对比度不达标就沿白/深方向推，保留色相
+        let cloud = self.adapt(cy, t.cloud, 24.0, false);
+        let sun = self.adapt(cy, t.sun, 24.0, false);
+        let rain = self.adapt(cy, t.rain, 24.0, false);
         match kind {
-            Icon::ClearDay => self.sun(cx, cy, size, t.sun),
-            Icon::ClearNight => self.moon(cx, cy, size, t.cloud),
+            Icon::ClearDay => self.sun(cx, cy, size, sun),
+            Icon::ClearNight => self.moon(cx, cy, size, cloud),
             Icon::PartlyDay => {
-                self.sun(cx - size * 0.16, cy - size * 0.16, size * 0.66, t.sun);
-                self.cloud(cx + size * 0.07, cy + size * 0.12, size * 0.84, size * 0.60, t.cloud);
+                self.sun(cx - size * 0.16, cy - size * 0.16, size * 0.66, sun);
+                self.cloud(cx + size * 0.07, cy + size * 0.12, size * 0.84, size * 0.60, cloud);
             }
             Icon::PartlyNight => {
-                self.moon(cx - size * 0.18, cy - size * 0.18, size * 0.60, t.cloud);
-                self.cloud(cx + size * 0.07, cy + size * 0.12, size * 0.84, size * 0.60, t.cloud);
+                self.moon(cx - size * 0.18, cy - size * 0.18, size * 0.60, cloud);
+                self.cloud(cx + size * 0.07, cy + size * 0.12, size * 0.84, size * 0.60, cloud);
             }
-            Icon::Cloudy => self.cloud(cx, cy, size * 0.92, size * 0.66, t.cloud),
+            Icon::Cloudy => self.cloud(cx, cy, size * 0.92, size * 0.66, cloud),
             Icon::Fog => {
-                let pen = self.gp.pen(t.cloud, size * 0.085);
+                let pen = self.gp.pen(cloud, size * 0.085);
                 for (i, w) in [0.78f32, 0.92, 0.66].iter().enumerate() {
                     let y = cy - size * 0.20 + (i as f32) * size * 0.20;
                     let half = size * w / 2.0;
@@ -305,20 +404,20 @@ impl<'a> Ctx<'a> {
                 free_pen(self.gp, pen);
             }
             Icon::Drizzle => {
-                self.cloud(cx, cy - size * 0.12, size * 0.92, size * 0.64, t.cloud);
-                self.drops(cx, cy + size * 0.02, size * 0.80, t.rain, false);
+                self.cloud(cx, cy - size * 0.12, size * 0.92, size * 0.64, cloud);
+                self.drops(cx, cy + size * 0.02, size * 0.80, rain, false);
             }
             Icon::Rain => {
-                self.cloud(cx, cy - size * 0.14, size * 0.92, size * 0.64, t.cloud);
-                self.drops(cx, cy, size, t.rain, false);
+                self.cloud(cx, cy - size * 0.14, size * 0.92, size * 0.64, cloud);
+                self.drops(cx, cy, size, rain, false);
             }
             Icon::Snow => {
-                self.cloud(cx, cy - size * 0.14, size * 0.92, size * 0.64, t.cloud);
-                self.drops(cx, cy, size, t.cloud, true);
+                self.cloud(cx, cy - size * 0.14, size * 0.92, size * 0.64, cloud);
+                self.drops(cx, cy, size, cloud, true);
             }
             Icon::Thunder => {
-                self.cloud(cx, cy - size * 0.16, size * 0.92, size * 0.62, t.cloud);
-                self.bolt(cx, cy - size * 0.02, size, t.bolt);
+                self.cloud(cx, cy - size * 0.16, size * 0.92, size * 0.62, cloud);
+                self.bolt(cx, cy - size * 0.02, size, self.adapt(cy, t.bolt, 24.0, false));
             }
         }
     }
@@ -333,8 +432,10 @@ pub fn draw_widget(
     status: &str,
     scale: f32,
     now_label: &str,
+    rows: &[f32],
+    row_sd: &[f32],
 ) {
-    let ctx = Ctx { gp, g: canvas.graphics, theme, s: scale };
+    let ctx = Ctx { gp, g: canvas.graphics, theme, s: scale, rows, row_sd };
     canvas.clear(gp);
 
     // 极低不透明度的底：让整块区域可点击/可拖动，同时视觉上完全透明
@@ -389,10 +490,10 @@ pub fn draw_widget(
     // 逐日
     for (i, d) in wx.days.iter().enumerate() {
         let y = ctx.px(296.0 + i as f32 * 36.0);
-        ctx.text(&d.label, pad, y + ctx.px(5.0), 15.0, theme.text, ALIGN_NEAR, false, theme.body_family);
+        ctx.text(&d.label, pad, y + ctx.px(5.0), 15.0, theme.text, ALIGN_NEAR, true, theme.body_family);
         ctx.icon(code_to_icon(d.code, true), ctx.px(106.0), y + ctx.px(16.0), ctx.px(26.0));
         ctx.text(&temp_str(d.tmin), ctx.px(276.0), y + ctx.px(5.0), 15.0, theme.sub, ALIGN_FAR, false, theme.body_family);
-        ctx.text(&temp_str(d.tmax), right, y + ctx.px(5.0), 15.0, theme.text, ALIGN_FAR, false, theme.body_family);
+        ctx.text(&temp_str(d.tmax), right, y + ctx.px(5.0), 15.0, theme.text, ALIGN_FAR, true, theme.body_family);
     }
 
     ctx.divider(ctx.px(470.0));
@@ -400,11 +501,11 @@ pub fn draw_widget(
     // 底部指标
     let wind_unit = if wx.fahrenheit { "mph" } else { "km/h" };
     let fy = ctx.px(482.0);
-    ctx.text(&format!("湿度 {}%", cur.humidity.round() as i32), pad, fy, 14.0, theme.sub, ALIGN_NEAR, false, theme.body_family);
-    ctx.text(&format!("风 {} {}", cur.wind.round() as i32, wind_unit), ctx.px(BASE_W as f32 / 2.0), fy, 14.0, theme.sub, ALIGN_CENTER, false, theme.body_family);
+    ctx.text(&format!("湿度 {}%", cur.humidity.round() as i32), pad, fy, 14.0, theme.sub, ALIGN_NEAR, true, theme.body_family);
+    ctx.text(&format!("风 {} {}", cur.wind.round() as i32, wind_unit), ctx.px(BASE_W as f32 / 2.0), fy, 14.0, theme.sub, ALIGN_CENTER, true, theme.body_family);
     let aqi = match wx.aqi {
         Some(v) => format!("空气 {} {}", aqi_text(v), v.round() as i32),
         None => "空气 --".to_string(),
     };
-    ctx.text(&aqi, right, fy, 14.0, theme.accent, ALIGN_FAR, false, theme.body_family);
+    ctx.text(&aqi, right, fy, 14.0, theme.accent, ALIGN_FAR, true, theme.body_family);
 }
