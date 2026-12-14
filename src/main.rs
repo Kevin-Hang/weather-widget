@@ -22,6 +22,7 @@ const WM_APP_DATA: UINT = WM_APP + 1;
 const WM_APP_TRAY: UINT = WM_APP + 2;
 const WM_APP_Z: UINT = WM_APP + 3;
 
+const IDT_SMOKE: usize = 6;
 const IDT_CLOCK: usize = 1;
 const IDT_FETCH: usize = 2;
 const IDT_BG: usize = 3;
@@ -1277,6 +1278,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_TIMER => {
             let a = app();
             match wparam {
+                IDT_SMOKE => {
+                    dbg("smoke: message loop ready");
+                    DestroyWindow(hwnd);
+                }
                 IDT_CLOCK => redraw(),
                 IDT_BG => {
                     resample_bg();
@@ -1391,7 +1396,10 @@ fn main() {
         }
 
         let cfg = config::load();
-        autostart::sync_path();
+        let smoke = args.iter().any(|v| v == "--smoke-test");
+        if !smoke {
+            autostart::sync_path();
+        }
         let screen = GetDC(NULL);
         let dpi = GetDeviceCaps(screen, LOGPIXELSX).max(96);
         ReleaseDC(NULL, screen);
@@ -1410,6 +1418,9 @@ fn main() {
 
         let canvas = Canvas::new(&gp, wpx, hpx);
         dbg(&format!("canvas ok={} {}x{} scale={} dpi={}", canvas.is_some(), wpx, hpx, scale, dpi));
+        if smoke && canvas.is_none() {
+            std::process::exit(2);
+        }
         let stats = BgStats::default();
         let theme = build_theme(&stats);
 
@@ -1484,7 +1495,12 @@ fn main() {
         resample_bg();
         dbg(&format!("bg lum={:.3} std={:.3} edge={:.3} ok={}", app().stats.lum, app().stats.std, app().stats.edge, app().stats.ok));
         redraw();
-        spawn_fetch();
+        if smoke {
+            // Exercise the real window, tray and timers without geolocation or registry writes.
+            SetTimer(hwnd, IDT_SMOKE, 10_000, std::ptr::null_mut());
+        } else {
+            spawn_fetch();
+        }
 
         // 调试：启动后把自己最小化，验证自检能还原（--selftest-minimize）
         if args.iter().any(|v| v == "--selftest-minimize") {

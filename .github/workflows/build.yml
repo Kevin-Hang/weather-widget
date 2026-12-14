@@ -2,6 +2,7 @@ name: build
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
   workflow_dispatch:
@@ -17,35 +18,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (gnu target)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-
-      # 不要用 choco 装 MinGW，也不要让 runner 预装的那份进 PATH。
-      # .cargo/config.toml 里 link-self-contained=yes 让 rustc 使用工具链自带的 MinGW
-      # （lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained）。若 PATH 里另有一份
-      # gcc（windows-latest 预装 Strawberry Perl / choco mingw），链接器会混用两套
-      # CRT/目标文件，产出的 exe 启动即栈溢出（v1.1.0 发布版异常码 0xC00000FD）。
-      # 本地无系统 gcc、只用工具链自带 MinGW 构建则完全正常。
-
-      - name: Build
+      - name: Install Rust (complete GNU toolchain)
         shell: pwsh
         run: |
-          # 把工具链自带的 MinGW 前置到 PATH，让链接器优先用这一套。
-          # windows-latest 预装 Strawberry Perl / choco 的 gcc，若 rustc 解析到那一份，
-          # 就会混用两套 CRT/目标文件，产出的 exe 启动即栈溢出（v1.1.0 异常码 0xC00000FD）。
-          $sysroot = rustc --print sysroot
+          rustup toolchain install 1.100.1-x86_64-pc-windows-gnu --profile minimal --component rust-mingw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test
+        shell: pwsh
+        run: |
+          $tc = '1.100.1-x86_64-pc-windows-gnu'
+          rustc +$tc -vV
+          $sysroot = rustc +$tc --print sysroot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sc = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
-          Write-Host "self-contained 存在=$(Test-Path $sc)"
-          if (Test-Path $sc) {
-            Get-ChildItem $sc -Filter *.exe | ForEach-Object { Write-Host "  自带: $($_.Name)" }
-            $env:PATH = "$sc;$env:PATH"
-          }
-          Write-Host "gcc  -> $((Get-Command gcc -ErrorAction SilentlyContinue).Source)"
-          Write-Host "w64gcc-> $((Get-Command x86_64-w64-mingw32-gcc -ErrorAction SilentlyContinue).Source)"
-          Write-Host "ld   -> $((Get-Command ld -ErrorAction SilentlyContinue).Source)"
-          cargo build --release
+          $gcc = Join-Path $sc 'x86_64-w64-mingw32-gcc.exe'
+          if (!(Test-Path $gcc)) { throw "Bundled linker missing: $gcc" }
+          $env:PATH = "$sc;$env:PATH"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $gcc
+          "BUILD_LINKER=$gcc" >> $env:GITHUB_ENV
+          Write-Host "Build linker: $gcc"
+          cargo +$tc test --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +$tc build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package
         shell: pwsh
@@ -60,42 +56,40 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'weather-smoke'
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $env:WEATHER_WIDGET_LOG = Join-Path $PWD 'startup.log'
           $exe = Join-Path $PWD 'dist/weather-widget-windows-x64.exe'
           $rep = @()
-          $rep += "rustc: $((rustc --version) 2>&1)"
-          $rep += "gcc: $((Get-Command gcc -ErrorAction SilentlyContinue).Source)"
-          $rep += "w64gcc: $((Get-Command x86_64-w64-mingw32-gcc -ErrorAction SilentlyContinue).Source)"
-          $rep += "ld: $((Get-Command ld -ErrorAction SilentlyContinue).Source)"
+          $rep += "rustc: $((rustc +1.100.1-x86_64-pc-windows-gnu --version) 2>&1)"
+          $rep += "build linker: $env:BUILD_LINKER"
           $rep += "exe size: $((Get-Item $exe).Length)"
 
           # 1) 不需要窗口的最小路径：能跑通说明 exe 本身可加载、可执行
           $z = Join-Path $PWD 'z.txt'
-          $p1 = Start-Process -FilePath $exe -ArgumentList '--dump-z', $z -PassThru -Wait
+          $p1 = Start-Process -FilePath $exe -ArgumentList '--dump-z', $z -PassThru -WindowStyle Hidden
+          if (!$p1.WaitForExit(15000)) { Stop-Process -Id $p1.Id -Force; throw 'Minimal startup timed out' }
           $rep += "--dump-z exit=$($p1.ExitCode) output_exists=$(Test-Path $z)"
-          if ($p1.ExitCode -ne 0) {
+          if ($p1.ExitCode -ne 0 -or !(Test-Path $z)) {
             $rep += "RESULT=FAIL 最小路径崩溃"
             $rep | Out-File -FilePath smoke-report.txt -Encoding utf8
             throw ("exe 最小路径崩溃，退出码 0x{0:X8}" -f $p1.ExitCode)
           }
 
           # 2) 完整启动（需要窗口/托盘）
-          $p = Start-Process -FilePath $exe -PassThru
-          Start-Sleep -Seconds 10
-          if ($p.HasExited) {
-            $rep += "full-start exit=$($p.ExitCode)"
-            if ($p.ExitCode -ne 0) {
-              $rep += "RESULT=FAIL 完整启动崩溃"
-              $rep | Out-File -FilePath smoke-report.txt -Encoding utf8
-              throw ("组件崩溃退出，退出码 0x{0:X8}" -f $p.ExitCode)
-            }
-            $rep += "RESULT=WARN 退出码 0，runner 可能没有交互式桌面会话"
-          } else {
-            $rep += "full-start alive pid=$($p.Id)"
-            $rep += "RESULT=OK"
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru -WindowStyle Hidden
+          if (!$p.WaitForExit(25000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'GUI smoke test timed out'
           }
+          $rep += "full-start exit=$($p.ExitCode)"
+          $ready = (Test-Path $env:WEATHER_WIDGET_LOG) -and
+            (Select-String -Quiet -SimpleMatch 'smoke: message loop ready' -Path $env:WEATHER_WIDGET_LOG)
+          $ok = $p.ExitCode -eq 0 -and $ready
+          $rep += "GUI ready=$ready"
           $rep | Out-File -FilePath smoke-report.txt -Encoding utf8
           Write-Host ($rep -join "`n")
+          if (!$ok) { throw ("GUI startup failed: 0x{0:X8}" -f $p.ExitCode) }
 
       # 诊断报告：冒烟测试失败时也能拿到，artifact 不受前序步骤失败影响
       - name: Upload smoke report
@@ -103,7 +97,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: smoke-report
-          path: smoke-report.txt
+          path: |
+            smoke-report.txt
+            startup.log
           if-no-files-found: warn
 
       - name: Upload artifact
