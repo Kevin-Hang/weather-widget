@@ -12,6 +12,7 @@ Rust 写的轻量天气桌面小组件，样式参考 MSN 天气。Windows 专�
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)
 ![rust](https://img.shields.io/badge/rust-stable--x86__64--pc--windows--gnu-orange)
 ![deps](https://img.shields.io/badge/dependencies-0-brightgreen)
+![license](https://img.shields.io/badge/license-Unlicense-lightgrey)
 
 ---
 
@@ -183,3 +184,13 @@ src/
 - 需要联网；离线时保留上次数据并显示错误提示，2 分钟后重试。
 - 壁纸为纯色或幻灯片切换时，配色采样会有短暂延迟（最多 60 秒）。
 - 切换显示器或改分辨率后，组件会被自动夹回所在显示器的工作区。
+
+---
+
+## 许可
+
+[Unlicense](LICENSE) —— 公共领域奉献，**没有任何限制**。
+
+可以自由复制、修改、发布、编译、出售或分发本软件，源码或二进制形式均可，商用或非商用均可，无需署名、无需保留许可声明、无需附带任何条件。软件按「原样」提供，不含任何担保。
+
+> 说明：不加许可文件时，GitHub 上的公开仓库默认是「保留所有权利」，并不等于开源。想换成更常见的宽松许可，可改用 [MIT](https://opensource.org/license/mit)（仅要求保留版权声明）或 [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)（另一种公共领域声明，法律文本更正式）。
