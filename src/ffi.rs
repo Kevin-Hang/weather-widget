@@ -184,6 +184,7 @@ pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 pub const WS_EX_TOPMOST: DWORD = 0x0000_0008;
 pub const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
 pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+pub const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
 
 pub const CS_HREDRAW: UINT = 0x0001;
 pub const CS_VREDRAW: UINT = 0x0002;
@@ -348,6 +349,20 @@ extern "system" {
     pub fn GetDpiForWindow(hwnd: HWND) -> UINT;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn IsIconic(hWnd: HWND) -> BOOL;
+    pub fn WindowFromPoint(Point: POINT) -> HWND;
+    pub fn GetAncestor(hwnd: HWND, gaFlags: UINT) -> HWND;
+    pub fn GetWindow(hWnd: HWND, uCmd: UINT) -> HWND;
+    pub fn SetWinEventHook(
+        eventMin: DWORD,
+        eventMax: DWORD,
+        hmodWinEventProc: HINSTANCE,
+        lpfnWinEventProc: WINEVENTPROC,
+        idProcess: DWORD,
+        idThread: DWORD,
+        dwFlags: DWORD,
+    ) -> HANDLE;
+    pub fn UnhookWinEvent(hWinEventHook: HANDLE) -> BOOL;
     pub fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
     pub fn GetClassNameW(hWnd: HWND, lpClassName: LPWSTR, nMaxCount: INT) -> INT;
     pub fn FindWindowExW(hWndParent: HWND, hWndChildAfter: HWND, lpszClass: LPCWSTR, lpszWindow: LPCWSTR) -> HWND;
@@ -396,6 +411,7 @@ extern "system" {
     pub fn GetEnvironmentVariableW(lpName: LPCWSTR, lpBuffer: LPWSTR, nSize: DWORD) -> DWORD;
     pub fn CreateDirectoryW(lpPathName: LPCWSTR, lpSecurityAttributes: *mut c_void) -> BOOL;
     pub fn Sleep(dwMilliseconds: DWORD);
+    pub fn GetTickCount() -> DWORD;
 }
 
 #[link(name = "shell32")]
@@ -420,7 +436,22 @@ extern "system" {
 }
 
 pub type LONG = i32;
+pub type WINEVENTPROC = Option<unsafe extern "system" fn(HWND, DWORD, HWND, LONG, LONG, DWORD, DWORD)>;
 pub const HKEY_CURRENT_USER: HANDLE = 0x8000_0001isize as HANDLE;
+
+// WinEvent
+pub const EVENT_SYSTEM_FOREGROUND: DWORD = 0x0003;
+pub const EVENT_OBJECT_SHOW: DWORD = 0x8002;
+pub const EVENT_OBJECT_HIDE: DWORD = 0x8003;
+pub const EVENT_OBJECT_REORDER: DWORD = 0x8004;
+pub const WINEVENT_OUTOFCONTEXT: DWORD = 0x0000;
+pub const WINEVENT_SKIPOWNPROCESS: DWORD = 0x0002;
+
+// DWM
+pub const DWMWA_CLOAKED: DWORD = 14;
+pub const GA_ROOT: UINT = 2;
+pub const GW_HWNDPREV: UINT = 3;
+pub const GW_HWNDNEXT: UINT = 2;
 pub const KEY_READ: DWORD = 0x20019;
 pub const KEY_SET_VALUE: DWORD = 0x0002;
 pub const REG_SZ: DWORD = 1;

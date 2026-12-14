@@ -20,11 +20,13 @@ use weather::{code_to_icon, Icon, Weather};
 
 const WM_APP_DATA: UINT = WM_APP + 1;
 const WM_APP_TRAY: UINT = WM_APP + 2;
+const WM_APP_Z: UINT = WM_APP + 3;
 
 const IDT_CLOCK: usize = 1;
 const IDT_FETCH: usize = 2;
 const IDT_BG: usize = 3;
 const IDT_Z: usize = 4;
+const IDT_ZFAST: usize = 5;
 
 const IDM_REFRESH: usize = 1001;
 const IDM_CITY: usize = 1002;
@@ -62,6 +64,124 @@ struct App {
 static mut APP: *mut App = std::ptr::null_mut();
 static mut DLG_EDIT: HWND = NULL;
 static mut DLG_RESULT: Option<String> = None;
+static mut LAST_ANCHOR: HWND = NULL;
+static mut LAST_Z_TICK: DWORD = 0;
+static mut WIN_EVENT_HOOK: HANDLE = NULL;
+static mut FORCE_ABOVE: HWND = NULL;
+static mut LAST_COVER: HWND = NULL;
+static mut SHOT_N: u32 = 0;
+static mut LAST_STATE_KEY: u32 = u32::MAX;
+
+/// 诊断：把屏幕上某块区域（用户实际看到的内容）存成 24bpp BMP
+unsafe fn save_screen_bmp(path: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let screen = GetDC(NULL);
+    if screen.is_null() {
+        return false;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrReserved: 0,
+        },
+        bmiColors: [0; 3],
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, NULL, 0);
+    let hdc = CreateCompatibleDC(screen);
+    if dib.is_null() || hdc.is_null() || bits.is_null() {
+        if !hdc.is_null() {
+            DeleteDC(hdc);
+        }
+        if !dib.is_null() {
+            DeleteObject(dib);
+        }
+        ReleaseDC(NULL, screen);
+        return false;
+    }
+    let old = SelectObject(hdc, dib);
+    BitBlt(hdc, 0, 0, w, h, screen, x, y, SRCCOPY);
+
+    let row = ((w * 3 + 3) / 4) * 4;
+    let mut data = vec![0u8; (row * h) as usize];
+    let p = bits as *const u8;
+    for yy in 0..h {
+        let src = (yy * w * 4) as usize;
+        let dst = ((h - 1 - yy) * row) as usize;
+        for xx in 0..w {
+            let s = src + (xx * 4) as usize;
+            let d = dst + (xx * 3) as usize;
+            *data.get_mut(d).unwrap_or(&mut 0) = *p.add(s + 2);
+            *data.get_mut(d + 1).unwrap_or(&mut 0) = *p.add(s + 1);
+            *data.get_mut(d + 2).unwrap_or(&mut 0) = *p.add(s);
+        }
+    }
+
+    SelectObject(hdc, old);
+    DeleteDC(hdc);
+    DeleteObject(dib);
+    ReleaseDC(NULL, screen);
+
+    use std::io::Write;
+    let mut f = match std::fs::File::create(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let file_size = 14 + 40 + data.len() as u32;
+    let mut head: Vec<u8> = Vec::with_capacity(54);
+    head.extend_from_slice(b"BM");
+    head.extend_from_slice(&file_size.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&54u32.to_le_bytes());
+    head.extend_from_slice(&40u32.to_le_bytes());
+    head.extend_from_slice(&w.to_le_bytes());
+    head.extend_from_slice(&h.to_le_bytes());
+    head.extend_from_slice(&1u16.to_le_bytes());
+    head.extend_from_slice(&24u16.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    head.extend_from_slice(&0i32.to_le_bytes());
+    head.extend_from_slice(&0i32.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    let _ = f.write_all(&head);
+    let _ = f.write_all(&data);
+    true
+}
+
+/// 诊断：覆盖者窗口的细节（矩形 / 样式 / 是否分层透明 / 是否 cloaked）
+unsafe fn describe(h: HWND) -> String {
+    if h.is_null() {
+        return "-".to_string();
+    }
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(h, &mut r);
+    let ex = GetWindowLongPtrW(h, -20) as DWORD; // GWL_EXSTYLE
+    format!(
+        "{} hwnd={:?} rect={}x{}+{}+{} ex=0x{:x} layered={} transparent={} cloaked={}",
+        class_of(h),
+        h,
+        r.right - r.left,
+        r.bottom - r.top,
+        r.left,
+        r.top,
+        ex,
+        ex & WS_EX_LAYERED != 0,
+        ex & WS_EX_TRANSPARENT != 0,
+        is_cloaked(h)
+    )
+}
 
 fn app() -> &'static mut App {
     unsafe { &mut *APP }
@@ -206,58 +326,374 @@ struct ZScan {
     list: Vec<HWND>,
 }
 
+type DwmGetWindowAttributeFn = unsafe extern "system" fn(HWND, DWORD, *mut std::ffi::c_void, DWORD) -> LONG;
+static mut DWM_GET_WINDOW_ATTRIBUTE: Option<DwmGetWindowAttributeFn> = None;
+
+/// dwmapi.dll 动态加载（本机 MinGW 缺 libdwmapi.a，不能静态链接）
+unsafe fn load_dwm() {
+    if DWM_GET_WINDOW_ATTRIBUTE.is_some() {
+        return;
+    }
+    let name = w("dwmapi.dll");
+    let h = LoadLibraryW(name.as_ptr());
+    if h.is_null() {
+        dbg("dwmapi.dll 加载失败，cloaked 检测降级");
+        return;
+    }
+    let p = GetProcAddress(h, b"DwmGetWindowAttribute\0".as_ptr());
+    if !p.is_null() {
+        DWM_GET_WINDOW_ATTRIBUTE = Some(std::mem::transmute::<*mut std::ffi::c_void, DwmGetWindowAttributeFn>(p));
+    }
+}
+
+/// 窗口是否被 DWM 隐藏（UWP 挂起窗口、虚拟桌面外的窗口等）：API 仍报可见，但根本不渲染
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    load_dwm();
+    match DWM_GET_WINDOW_ATTRIBUTE {
+        Some(f) => {
+            let mut v: DWORD = 0;
+            let hr = f(hwnd, DWMWA_CLOAKED, &mut v as *mut DWORD as *mut std::ffi::c_void, std::mem::size_of::<DWORD>() as DWORD);
+            hr == 0 && v != 0
+        }
+        None => false,
+    }
+}
+
+unsafe fn is_empty_rect(hwnd: HWND) -> bool {
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut r) == 0 {
+        return true;
+    }
+    r.right - r.left <= 0 || r.bottom - r.top <= 0
+}
+
+/// 只收集「真正会盖住桌面」的窗口：可见、未最小化、未被 DWM 隐藏、有面积。
+/// 最小化 / cloaked / 零尺寸窗口虽然 IsWindowVisible 为真，但不会遮挡任何东西，
+/// 若把它们算进 Z 序会打断桌面层判定，导致小组件被压到壁纸下面。
 unsafe extern "system" fn scan_z(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let s = &mut *(lparam as *mut ZScan);
     if hwnd == s.self_hwnd || IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if IsIconic(hwnd) != 0 || is_cloaked(hwnd) || is_empty_rect(hwnd) {
         return 1;
     }
     s.list.push(hwnd);
     1
 }
 
-/// 桌面层锚点：从 Z 序最底端向上，找出「连续的一整块桌面层窗口」中最高的那一个。
-/// 小组件插在它正上方 —— 于是盖过壁纸/图标/背板，但必然低于任何应用窗口。
-/// （之前取"Z 序最高的桌面类窗口"是错的：背板/Shell 窗口有时会排在应用窗口之上。）
+/// 桌面层锚点：找出 Z 序最底端那一段「全是桌面层窗口」里最高的一个。
+///
+/// 做法：先找到**最低的非桌面窗口**（Z 序最靠下的应用/Shell 窗口），
+/// 它以下的所有窗口必然都是桌面层 —— 取其中最高者作锚点，小组件插在它正上方：
+/// 盖过壁纸/图标/背板，同时必然低于任何应用窗口。
 unsafe fn desktop_anchor(self_hwnd: HWND) -> HWND {
     let mut scan = ZScan { self_hwnd, list: Vec::with_capacity(64) };
     EnumWindows(Some(scan_z), &mut scan as *mut ZScan as LPARAM);
 
-    // EnumWindows 自顶向下；倒序即自底向上
-    let mut anchor = NULL;
-    for h in scan.list.iter().rev() {
+    // EnumWindows 自顶向下；list[0] 最靠上
+    let list = &scan.list;
+    let mut split = 0usize; // 最低非桌面窗口的下一个下标；0 表示没有任何非桌面窗口
+    for (i, h) in list.iter().enumerate().rev() {
         let mut buf = [0u16; 64];
         let n = GetClassNameW(*h, buf.as_mut_ptr(), buf.len() as INT);
-        if n <= 0 {
+        if n <= 0 || !is_desktop_class(&String::from_utf16_lossy(&buf[..n as usize])) {
+            split = i + 1;
             break;
         }
-        let name = String::from_utf16_lossy(&buf[..n as usize]);
-        if !is_desktop_class(&name) {
-            break;
-        }
-        anchor = *h;
     }
-    if anchor.is_null() {
-        // 兜底：Z 序最底端不是桌面层（异常环境），退而取最靠下的桌面类窗口
-        for h in scan.list.iter().rev() {
-            let mut buf = [0u16; 64];
-            let n = GetClassNameW(*h, buf.as_mut_ptr(), buf.len() as INT);
-            if n > 0 && is_desktop_class(&String::from_utf16_lossy(&buf[..n as usize])) {
-                anchor = *h;
-                break;
-            }
+    let anchor = if split < list.len() { list[split] } else { NULL };
+
+    unsafe {
+        if anchor != LAST_ANCHOR {
+            LAST_ANCHOR = anchor;
+            let tail: Vec<String> = list.iter().rev().take(10).map(|h| class_of(*h)).collect();
+            dbg(&format!(
+                "anchor={:?} split={}/{} bottom→up: {}",
+                anchor,
+                split,
+                list.len(),
+                tail.join(" | ")
+            ));
         }
     }
-    dbg(&format!("desktop anchor={:?} of {} windows", anchor, scan.list.len()));
     anchor
+}
+
+unsafe fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as INT);
+    if n <= 0 {
+        "?".to_string()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+struct ZDump {
+    lines: Vec<String>,
+}
+
+/// 诊断用：把当前所有可见顶层窗口按 Z 序（自顶向下）连同标志位写到文件
+unsafe extern "system" fn dump_z_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let d = &mut *(lparam as *mut ZDump);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut r);
+    let cls = class_of(hwnd);
+    d.lines.push(format!(
+        "{}\t{}\t{}x{}+{}+{}\ticonic={}\tcloaked={}\tempty={}\tdesktop={}",
+        hwnd as isize,
+        cls,
+        r.right - r.left,
+        r.bottom - r.top,
+        r.left,
+        r.top,
+        IsIconic(hwnd) != 0,
+        is_cloaked(hwnd),
+        is_empty_rect(hwnd),
+        is_desktop_class(&cls)
+    ));
+    1
 }
 
 /// 贴在桌面层：浮在壁纸/图标之上、任何应用窗口之下。
 /// 桌面露出时可见；有窗口压上来就被盖住 —— 只在纯桌面可见。
+unsafe fn root_of(h: HWND) -> HWND {
+    let r = GetAncestor(h, GA_ROOT);
+    if r.is_null() {
+        h
+    } else {
+        r
+    }
+}
+
+/// 谁盖住了小组件：在中心与两个角做命中测试，返回覆盖者的顶层窗口；都没被盖则返回 NULL
+unsafe fn covered_by(self_hwnd: HWND) -> HWND {
+    let a = app();
+    let (w, h) = size_px(a);
+    let pts = [(a.x + w / 2, a.y + h / 2), (a.x + 12, a.y + 12), (a.x + w - 12, a.y + h - 12)];
+    for (px, py) in pts {
+        let hit = WindowFromPoint(POINT { x: px, y: py });
+        if hit.is_null() {
+            continue;
+        }
+        let root = root_of(hit);
+        if root != self_hwnd {
+            return root;
+        }
+    }
+    NULL
+}
+
 unsafe fn apply_desktop_layer() {
     let a = app();
+    let anchor = if !FORCE_ABOVE.is_null() { FORCE_ABOVE } else { desktop_anchor(a.hwnd) };
+    if anchor.is_null() {
+        // 找不到安全锚点时**保持现状**。此前退回 HWND_BOTTOM 会把窗口压到壁纸层以下，
+        // 结果就是「点一下桌面组件就不见了」。
+        return;
+    }
+    SetWindowPos(a.hwnd, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+struct RawZ {
+    list: Vec<HWND>,
+}
+
+/// 原始 Z 序（含隐藏 / 最小化 / cloaked），用于精确定位自己与桌面层的相对位置
+unsafe extern "system" fn scan_raw(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let s = &mut *(lparam as *mut RawZ);
+    s.list.push(hwnd);
+    1
+}
+
+unsafe fn z_index(list: &[HWND], h: HWND) -> Option<usize> {
+    list.iter().position(|x| *x == h)
+}
+
+/// 精确自检：直接在原始 Z 序里看「自己上方是否压着桌面类窗口」。
+/// 返回（是否被桌面层压住, 状态文本, 压住自己的那个桌面窗口）
+///
+/// 注意：`WindowFromPoint` 对逐像素透明的分层窗口不可靠 —— 实测组件明明画在 Progman 之上、
+/// 截图也可见，命中测试却返回 Progman。判定一律用 Z 序，不用命中测试。
+unsafe fn z_self_check() -> (bool, String, HWND) {
+    let a = app();
+    let mut raw = RawZ { list: Vec::with_capacity(96) };
+    EnumWindows(Some(scan_raw), &mut raw as *mut RawZ as LPARAM);
+
     let anchor = desktop_anchor(a.hwnd);
-    let after = if anchor.is_null() { HWND_BOTTOM } else { anchor };
-    SetWindowPos(a.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let self_idx = z_index(&raw.list, a.hwnd);
+    let anchor_idx = if anchor.is_null() { None } else { z_index(&raw.list, anchor) };
+
+    let mut above: HWND = NULL;
+    if let Some(si) = self_idx {
+        for h in raw.list.iter().take(si) {
+            if IsWindowVisible(*h) != 0
+                && IsIconic(*h) == 0
+                && !is_cloaked(*h)
+                && !is_empty_rect(*h)
+                && is_desktop_class(&class_of(*h))
+            {
+                above = *h;
+                break;
+            }
+        }
+    }
+
+    let status = format!(
+        "self_idx={:?}/{} anchor={:?}({:?}) above_desktop={} visible={} iconic={} cloaked={}",
+        self_idx,
+        raw.list.len(),
+        anchor,
+        anchor_idx,
+        if above.is_null() { "-".to_string() } else { class_of(above) },
+        IsWindowVisible(a.hwnd) != 0,
+        IsIconic(a.hwnd) != 0,
+        is_cloaked(a.hwnd)
+    );
+    (!above.is_null(), status, above)
+}
+
+/// 自检 + 自愈（每秒一次；WinEvent 触发时也会调，但不做日志/截图）
+/// 1. 自己被最小化 / 隐藏 → 立即还原。
+///    「返回桌面」会把所有顶层窗口最小化，组件是 WS_EX_TOOLWINDOW（无任务栏按钮），被最小化后
+///    用户没有任何手段还原它 —— 这正是「点返回桌面后组件消失」的最可能原因。
+/// 2. 被桌面层（壁纸/图标层）盖住 → 直接插到那个窗口上方。
+/// 3. 每次重推分层内容，防 DWM 在层级变动后丢画面。
+/// 高频自愈：从自己往上看，若紧邻上方是桌面类窗口（被桌面层压住），
+/// 就插到「这一段连续桌面窗口里最高的那个」之上 —— 仍然低于其上方的任何应用窗口。
+///
+/// 「返回桌面」会让资源管理器把 Progman 抬到最上面并持续维持，单次 SetWindowPos 会被立刻压回去，
+/// 所以必须高频重申（50ms）。
+unsafe fn raise_above_desktop(self_hwnd: HWND) -> bool {
+    let mut top: HWND = NULL;
+    let mut h = GetWindow(self_hwnd, GW_HWNDPREV);
+    let mut guard = 0;
+    while !h.is_null() && guard < 64 {
+        guard += 1;
+        let blocks = IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) && !is_empty_rect(h);
+        if blocks {
+            if is_desktop_class(&class_of(h)) {
+                top = h;
+            } else {
+                break; // 上方是真正的应用窗口：停在它下面
+            }
+        }
+        h = GetWindow(h, GW_HWNDPREV);
+    }
+    if top.is_null() {
+        return false;
+    }
+    FORCE_ABOVE = top;
+    SetWindowPos(self_hwnd, top, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    true
+}
+
+/// 从自己往下看：在遇到桌面层之前是否先撞见应用窗口 —— 是则说明自己跑到应用上面去了，需要降回去
+unsafe fn app_below_before_desktop(self_hwnd: HWND) -> bool {
+    let mut h = GetWindow(self_hwnd, GW_HWNDNEXT);
+    let mut guard = 0;
+    while !h.is_null() && guard < 256 {
+        guard += 1;
+        let blocks = IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) && !is_empty_rect(h);
+        if blocks {
+            return !is_desktop_class(&class_of(h));
+        }
+        h = GetWindow(h, GW_HWNDNEXT);
+    }
+    false
+}
+
+unsafe fn self_check(verbose: bool) {
+    let a = app();
+    let mut restored = false;
+    if IsIconic(a.hwnd) != 0 {
+        dbg("self ICONIC（被最小化）-> SW_SHOWNORMAL");
+        ShowWindow(a.hwnd, SW_SHOWNORMAL);
+        restored = true;
+    } else if IsWindowVisible(a.hwnd) == 0 {
+        dbg("self HIDDEN -> SW_SHOW");
+        ShowWindow(a.hwnd, SW_SHOW);
+        restored = true;
+    }
+
+    let raised = raise_above_desktop(a.hwnd);
+    let above_app = app_below_before_desktop(a.hwnd);
+
+    // 只在状态变化时写日志，避免每秒刷一行
+    let key = (raised as u32)
+        | ((above_app as u32) << 1)
+        | ((IsIconic(a.hwnd) != 0) as u32) << 2
+        | ((IsWindowVisible(a.hwnd) == 0) as u32) << 3
+        | (is_cloaked(a.hwnd) as u32) << 4;
+    if verbose && key != LAST_STATE_KEY {
+        LAST_STATE_KEY = key;
+        let (_, status, _) = z_self_check();
+        dbg(&format!("state {status} raised={raised} above_app={above_app}"));
+    }
+
+    if verbose {
+        // 诊断：每 tick 截图（环形覆盖，保留最近 40 张）
+        if let Ok(dir) = std::env::var("WEATHER_WIDGET_SHOTS") {
+            let (w, h) = size_px(a);
+            let n = SHOT_N;
+            SHOT_N += 1;
+            let path = format!("{dir}\\tick{:03}.bmp", n % 40);
+            let ok = save_screen_bmp(&path, a.x, a.y, w, h);
+            if !ok {
+                dbg(&format!("  shot failed {path}"));
+            }
+        }
+    }
+
+    if !raised && above_app {
+        // 跑到应用窗口上面去了 → 降回桌面锚点
+        FORCE_ABOVE = NULL;
+        apply_desktop_layer();
+    }
+    let _ = restored;
+    // 重新推送一次分层内容，防止 DWM 在层级变动后丢内容
+    redraw();
+}
+
+/// WinEvent 回调：前台切换 / 窗口显示隐藏 / Z 序重排时，立刻重新贴回桌面层。
+/// 回调里不直接调 SetWindowPos（会重入），改为给自己投一条消息。
+unsafe extern "system" fn win_event_proc(_hook: HWND, _event: DWORD, _hwnd: HWND, _obj: LONG, _child: LONG, _thread: DWORD, _time: DWORD) {
+    let a = APP;
+    if a.is_null() {
+        return;
+    }
+    PostMessageW((*a).hwnd, WM_APP_Z, 0, 0);
+}
+
+unsafe fn install_win_event_hook() {
+    WIN_EVENT_HOOK = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        NULL,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    if WIN_EVENT_HOOK.is_null() {
+        dbg("SetWinEventHook(FOREGROUND) 失败");
+    }
+    let h2 = SetWinEventHook(
+        EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_REORDER,
+        NULL,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    if h2.is_null() {
+        dbg("SetWinEventHook(SHOW..REORDER) 失败");
+    }
 }
 
 /// 启动/改分辨率后：把窗口整个夹回所在显示器的工作区，避免一半在屏外
@@ -594,9 +1030,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_WINDOWPOSCHANGING => {
             // 始终压在桌面层：任何把小组件提到应用窗口之上的请求都改回桌面锚点
             let p = &mut *(lparam as *mut WINDOWPOS);
-            let anchor = desktop_anchor(hwnd);
-            p.hwndInsertAfter = if anchor.is_null() { HWND_BOTTOM } else { anchor };
-            p.flags &= !SWP_NOZORDER;
+            let anchor = if !FORCE_ABOVE.is_null() { FORCE_ABOVE } else { desktop_anchor(hwnd) };
+            if anchor.is_null() {
+                // 没有安全锚点：不动 Z 序，避免被压到壁纸下面
+                p.flags |= SWP_NOZORDER;
+            } else {
+                p.hwndInsertAfter = anchor;
+                p.flags &= !SWP_NOZORDER;
+            }
+            0
+        }
+        WM_APP_Z => {
+            // WinEvent 触发的即时重申；60ms 内合并，避免事件风暴
+            let now = GetTickCount();
+            if now.wrapping_sub(LAST_Z_TICK) >= 60 {
+                LAST_Z_TICK = now;
+                self_check(false);
+            }
             0
         }
         WM_LBUTTONDOWN => {
@@ -682,7 +1132,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     resample_bg();
                     redraw();
                 }
-                IDT_Z => apply_desktop_layer(),
+                IDT_Z => self_check(true),
+                IDT_ZFAST => {
+                    // 50ms 高频：只做「被桌面层压住 → 抬上去」这一件事
+                    let a = app();
+                    if !raise_above_desktop(a.hwnd) && app_below_before_desktop(a.hwnd) {
+                        FORCE_ABOVE = NULL;
+                        apply_desktop_layer();
+                    }
+                }
                 IDT_FETCH => spawn_fetch(),
                 _ => {}
             }
@@ -715,6 +1173,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             KillTimer(hwnd, IDT_FETCH);
             KillTimer(hwnd, IDT_BG);
             KillTimer(hwnd, IDT_Z);
+            KillTimer(hwnd, IDT_ZFAST);
+            if !WIN_EVENT_HOOK.is_null() {
+                UnhookWinEvent(WIN_EVENT_HOOK);
+                WIN_EVENT_HOOK = NULL;
+            }
             tray_remove(hwnd);
             if let Some(c) = a.canvas.take() {
                 c.destroy(&a.gp);
@@ -758,6 +1221,14 @@ fn main() {
             for (i, k) in kinds.iter().enumerate() {
                 trayicon::dump_icon_bmp(&gp, *k, dump_size, &format!("{}\\icon{}.bmp", args[2], i));
             }
+            return;
+        }
+
+        // 调试：导出当前 Z 序（--dump-z <文件>）
+        if args.len() >= 3 && args[1] == "--dump-z" {
+            let mut d = ZDump { lines: Vec::new() };
+            EnumWindows(Some(dump_z_proc), &mut d as *mut ZDump as LPARAM);
+            let _ = std::fs::write(&args[2], d.lines.join("\n"));
             return;
         }
 
@@ -852,16 +1323,23 @@ fn main() {
 
         SetTimer(hwnd, IDT_CLOCK, 30_000, std::ptr::null_mut());
         SetTimer(hwnd, IDT_BG, 60_000, std::ptr::null_mut());
-        SetTimer(hwnd, IDT_Z, 2_000, std::ptr::null_mut());
+        SetTimer(hwnd, IDT_Z, 1_000, std::ptr::null_mut());
+        SetTimer(hwnd, IDT_ZFAST, 50, std::ptr::null_mut());
         SetTimer(hwnd, IDT_FETCH, 20 * 60_000, std::ptr::null_mut());
 
         tray_add(hwnd);
+        install_win_event_hook();
         ShowWindow(hwnd, SW_SHOW);
         apply_desktop_layer();
         resample_bg();
         dbg(&format!("bg lum={:.3} std={:.3} edge={:.3} ok={}", app().stats.lum, app().stats.std, app().stats.edge, app().stats.ok));
         redraw();
         spawn_fetch();
+
+        // 调试：启动后把自己最小化，验证自检能还原（--selftest-minimize）
+        if args.iter().any(|v| v == "--selftest-minimize") {
+            ShowWindow(hwnd, 6); // SW_MINIMIZE
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, NULL, 0, 0) > 0 {
