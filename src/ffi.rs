@@ -167,6 +167,15 @@ pub struct SYSTEMTIME {
     pub wMilliseconds: u16,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TRACKMOUSEEVENT {
+    pub cbSize: DWORD,
+    pub dwFlags: DWORD,
+    pub hwndTrack: HWND,
+    pub dwHoverTime: DWORD,
+}
+
 // 窗口样式
 pub const WS_POPUP: DWORD = 0x8000_0000;
 pub const WS_VISIBLE: DWORD = 0x1000_0000;
@@ -209,6 +218,9 @@ pub const WM_LBUTTONDOWN: UINT = 0x0201;
 pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
 pub const WM_RBUTTONUP: UINT = 0x0205;
+pub const WM_MBUTTONUP: UINT = 0x0208;
+pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_DPICHANGED: UINT = 0x02E0;
 pub const WM_WINDOWPOSCHANGING: UINT = 0x0046;
 pub const WM_APP: UINT = 0x8000;
@@ -237,9 +249,13 @@ pub const SWP_SHOWWINDOW: UINT = 0x0040;
 pub const TPM_RETURNCMD: UINT = 0x0100;
 pub const TPM_RIGHTBUTTON: UINT = 0x0002;
 pub const MF_STRING: UINT = 0x0000;
+pub const MF_GRAYED: UINT = 0x0001;
+pub const MF_POPUP: UINT = 0x0010;
 pub const MF_SEPARATOR: UINT = 0x0800;
 pub const MF_CHECKED: UINT = 0x0008;
 pub const MF_UNCHECKED: UINT = 0x0000;
+
+pub const TME_LEAVE: DWORD = 0x0000_0002;
 
 pub const NIM_ADD: DWORD = 0x0000_0000;
 pub const NIM_MODIFY: DWORD = 0x0000_0001;
@@ -252,6 +268,7 @@ pub const IDI_APPLICATION: usize = 32512;
 pub const IDC_SIZENWSE: usize = 32642;
 pub const IDC_SIZENESW: usize = 32643;
 pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
 
 pub const SM_SWAPBUTTON: INT = 23;
 pub const VK_LBUTTON: INT = 1;
@@ -324,6 +341,7 @@ extern "system" {
     pub fn ReleaseCapture() -> BOOL;
     pub fn GetAsyncKeyState(vKey: INT) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> BOOL;
     pub fn TrackPopupMenu(
         hMenu: HMENU,
         uFlags: UINT,

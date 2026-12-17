@@ -93,6 +93,8 @@ fnptr!(FMeasureString, (*mut c_void, *const u16, i32, *mut c_void, *const RectF,
 fnptr!(FLoadImageFromFile, (*const u16, *mut *mut c_void) -> GpStatus);
 fnptr!(FGetImageWH, (*mut c_void, *mut i32) -> GpStatus);
 fnptr!(FDrawImageRectI, (*mut c_void, *mut c_void, i32, i32, i32, i32) -> GpStatus);
+fnptr!(FSetClipRect, (*mut c_void, REAL, REAL, REAL, REAL, i32) -> GpStatus);
+fnptr!(FResetClip, (*mut c_void) -> GpStatus);
 
 pub struct Gp {
     token: usize,
@@ -145,6 +147,8 @@ pub struct Gp {
     pub get_image_width: Option<FGetImageWH>,
     pub get_image_height: Option<FGetImageWH>,
     pub draw_image_rect_i: Option<FDrawImageRectI>,
+    pub set_clip_rect: Option<FSetClipRect>,
+    pub reset_clip: Option<FResetClip>,
 }
 
 unsafe fn sym<T>(m: HINSTANCE, name: &str) -> Option<T> {
@@ -242,6 +246,8 @@ impl Gp {
                 get_image_width: sym(m, "GdipGetImageWidth"),
                 get_image_height: sym(m, "GdipGetImageHeight"),
                 draw_image_rect_i: sym(m, "GdipDrawImageRectI"),
+                set_clip_rect: sym(m, "GdipSetClipRect"),
+                reset_clip: sym(m, "GdipResetClip"),
             })
         }
     }
@@ -346,6 +352,18 @@ impl Gp {
         let fmt = self.format(align, line_align);
         unsafe {
             (self.draw_string)(g, s.as_ptr(), s.len() as i32, font.raw, &rect, fmt.raw, brush.raw);
+        }
+    }
+
+    pub fn set_clip_rect(&self, g: *mut c_void, x: REAL, y: REAL, w: REAL, h: REAL) {
+        if let Some(f) = self.set_clip_rect {
+            unsafe { f(g, x, y, w, h, 0) }; // CombineModeReplace = 0
+        }
+    }
+
+    pub fn reset_clip(&self, g: *mut c_void) {
+        if let Some(f) = self.reset_clip {
+            unsafe { f(g) };
         }
     }
 }

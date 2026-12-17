@@ -44,9 +44,6 @@ pub struct Day {
 
 #[derive(Clone)]
 pub struct Weather {
-    pub lat: f64,
-    pub lon: f64,
-    pub city: String,
     pub current: Current,
     pub hours: Vec<Hour>,
     pub days: Vec<Day>,
@@ -216,7 +213,7 @@ pub fn localize_name(name: &str, lat: f64, lon: f64) -> Option<String> {
     }
 }
 
-pub fn fetch(lat: f64, lon: f64, city: &str, fahrenheit: bool) -> Result<Weather, String> {
+pub fn fetch(lat: f64, lon: f64, fahrenheit: bool) -> Result<Weather, String> {
     let unit = if fahrenheit {
         "&temperature_unit=fahrenheit&wind_speed_unit=mph"
     } else {
@@ -232,12 +229,12 @@ pub fn fetch(lat: f64, lon: f64, city: &str, fahrenheit: bool) -> Result<Weather
     let body = http_get(&url)?;
     let j = json::parse(&body).ok_or("天气数据解析失败")?;
 
-    let mut wx = parse_weather(&j, city, lat, lon, fahrenheit)?;
+    let mut wx = parse_weather(&j, fahrenheit)?;
     wx.aqi = fetch_aqi(lat, lon).ok();
     Ok(wx)
 }
 
-fn parse_weather(j: &Json, city: &str, lat: f64, lon: f64, fahrenheit: bool) -> Result<Weather, String> {
+fn parse_weather(j: &Json, fahrenheit: bool) -> Result<Weather, String> {
     let cur = j.get("current").ok_or("缺少实时数据")?;
     let current = Current {
         temp: cur.get("temperature_2m").and_then(|v| v.f64()).ok_or("实时数据缺失")?,
@@ -295,7 +292,7 @@ fn parse_weather(j: &Json, city: &str, lat: f64, lon: f64, fahrenheit: bool) -> 
         });
     }
 
-    Ok(Weather { lat, lon, city: city.to_string(), current, hours, days, aqi: None, fahrenheit })
+    Ok(Weather { current, hours, days, aqi: None, fahrenheit })
 }
 
 fn fetch_aqi(lat: f64, lon: f64) -> Result<f64, String> {
@@ -327,7 +324,7 @@ mod tests {
                 "temperature_2m":[10,null,30],"weather_code":[null,2,3],"is_day":[0,0,0]},
             "daily":{"time":["2026-12-15","2026-12-16"],"temperature_2m_max":[null,21]}
         }"#).unwrap();
-        let wx = parse_weather(&j, "苏州", 31.3, 120.6, false).unwrap();
+        let wx = parse_weather(&j, false).unwrap();
         assert_eq!(wx.hours[0].temp, None);
         assert_eq!(wx.hours[0].code, Some(2));
         assert_eq!(wx.hours[1].label, "03时");

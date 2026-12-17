@@ -12,13 +12,18 @@ mod theme;
 mod trayicon;
 mod weather;
 
+use config::Location;
 use ffi::*;
 use gdiplus::Gp;
-use render::{draw_widget, Canvas};
+use render::{
+    draw_body, draw_chrome, draw_widget, layout_top_bar, transition_params, Backdrop, BarHit,
+    Canvas, TopBarLayout, TopBarState,
+};
 use sizing::{Corner, Drag};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use theme::{sample, Frost};
 use weather::{code_to_icon, Icon, Weather};
 
@@ -28,71 +33,113 @@ const WM_APP_Z: UINT = WM_APP + 3;
 
 const IDT_SMOKE: usize = 6;
 const IDT_DRAG: usize = 7;
+const IDT_ANIM: usize = 8;
 const IDT_FETCH: usize = 2;
 const IDT_BG: usize = 3;
 const IDT_Z: usize = 4;
 const IDT_ZFAST: usize = 5;
 
 const IDM_REFRESH: usize = 1001;
-const IDM_CITY: usize = 1002;
+const IDM_ADD_CITY: usize = 1002;
 const IDM_UNIT: usize = 1003;
 const IDM_AUTOSTART: usize = 1004;
 const IDM_EXIT: usize = 1005;
 const IDM_ORIGINAL_SIZE: usize = 1006;
+const IDM_REMOVE_CURRENT: usize = 1007;
+const IDM_CITY_BASE: usize = 1100;
+const IDM_REMOVE_BASE: usize = 1200;
 
 const DLG_EDIT_ID: usize = 2001;
+const ANIM_DURATION_MS: f32 = 220.0;
+const CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const NOTICE_TTL: Duration = Duration::from_secs(4);
 
-// 最多运行一个请求。设置变化时合并为最新意图，保留正在查询的城市。
-#[derive(Default)]
-struct Requests {
-    active: bool,
-    queued: bool,
-    city: Option<String>,
+#[derive(Default, Clone)]
+struct CityEntry {
+    weather: Option<Weather>,
+    updated: String,
+    stale: bool,
+    status: String,
+    fetched_at: Option<Instant>,
 }
 
-impl Requests {
-    fn begin(&mut self, city: Option<String>, changed: bool) -> bool {
-        if city.is_some() {
-            self.city = city;
-        }
-        if self.active {
-            self.queued |= changed;
-            return false;
-        }
-        self.active = true;
-        true
+struct Transition {
+    started: Instant,
+    duration_ms: f32,
+    dir: f32,
+    from_pill: Option<(f32, f32)>,
+    to_pill: Option<(f32, f32)>,
+    from_scroll: f32,
+    to_scroll: f32,
+    from_body: Vec<u8>,
+    to_body: Vec<u8>,
+}
+
+impl Transition {
+    fn progress(&self) -> f32 {
+        (self.started.elapsed().as_secs_f32() * 1000.0 / self.duration_ms).clamp(0.0, 1.0)
     }
 
-    fn finish(&mut self) -> bool {
-        self.active = false;
-        if std::mem::take(&mut self.queued) {
-            return false;
+    fn current_pill(&self, ease: f32) -> Option<(f32, f32)> {
+        match (self.from_pill, self.to_pill) {
+            (Some((fx, fw)), Some((tx, tw))) => Some((lerp(fx, tx, ease), lerp(fw, tw, ease))),
+            (_, to) => to,
         }
-        self.city = None;
-        true
+    }
+
+    fn current_scroll(&self, ease: f32) -> f32 {
+        lerp(self.from_scroll, self.to_scroll, ease)
     }
 }
 
-type FetchResult = Result<Weather, String>;
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
 
-    #[test]
-    fn latest_city_survives_unit_change_and_old_result_is_discarded() {
-        let mut req = Requests::default();
-        assert!(req.begin(None, false));
-        assert!(!req.begin(Some("苏州".into()), true));
-        assert!(!req.begin(Some("上海".into()), true));
-        assert!(!req.begin(None, true));
-        assert!(!req.finish());
-        assert!(req.begin(None, false));
-        assert_eq!(req.city.as_deref(), Some("上海"));
-        assert!(!req.begin(None, false));
-        assert!(req.finish());
-        assert!(req.city.is_none());
+fn step_city_index(active: usize, count: usize, delta: i32) -> Option<(usize, f32)> {
+    if count <= 1 || delta == 0 {
+        return None;
     }
+    let next = (active as isize + delta as isize).rem_euclid(count as isize) as usize;
+    let dir = if delta > 0 { 1.0 } else { -1.0 };
+    Some((next, dir))
+}
+
+fn consume_wheel_delta(accum: &mut i32, delta: i32) -> i32 {
+    *accum += delta;
+    if *accum <= -120 {
+        *accum = 0;
+        1 // 向下滚 → 下一个城市
+    } else if *accum >= 120 {
+        *accum = 0;
+        -1 // 向上滚 → 上一个城市
+    } else {
+        0
+    }
+}
+
+enum FetchMsg {
+    Initial {
+        gen: u64,
+        result: Result<(Location, Weather), String>,
+    },
+    CityWeather {
+        gen: u64,
+        loc: Location,
+        result: Result<Weather, String>,
+    },
+    AddedCity {
+        gen: u64,
+        result: Result<(Location, Weather), String>,
+    },
+    BatchDone {
+        gen: u64,
+    },
 }
 
 struct App {
@@ -100,19 +147,104 @@ struct App {
     hwnd: HWND,
     canvas: Option<Rc<Canvas>>,
     frost: Rc<Frost>,
-    weather: Option<Weather>,
-    status: String,
+    backdrop: Option<Rc<Backdrop>>,
     cfg: config::Config,
+    entries: Vec<CityEntry>,
+    top_bar: TopBarLayout,
+    scroll_x: f32,
+    hover: Option<BarHit>,
+    tracking_mouse: bool,
+    wheel_accum: i32,
+    transition: Option<Transition>,
+    notice: Option<(String, Instant)>,
+    global_status: String,
     x: i32,
     y: i32,
     dpi: u32,
     dragging: Option<Drag>,
-    updated: String,
     smoke: bool,
-    stale: bool,
-    requests: Requests,
-    tx: mpsc::Sender<FetchResult>,
-    rx: mpsc::Receiver<FetchResult>,
+    fetch_gen: u64,
+    batch_active: bool,
+    tx: mpsc::Sender<FetchMsg>,
+    rx: mpsc::Receiver<FetchMsg>,
+}
+
+impl App {
+    fn sync_entries(&mut self) {
+        self.entries.resize_with(self.cfg.cities.len(), CityEntry::default);
+    }
+
+    fn active_entry(&self) -> Option<&CityEntry> {
+        self.entries.get(self.cfg.active_city)
+    }
+
+    fn active_label(&self) -> String {
+        if let Some((msg, at)) = &self.notice {
+            if at.elapsed() < NOTICE_TTL {
+                return msg.clone();
+            }
+        }
+        let Some(entry) = self.active_entry() else {
+            return String::new();
+        };
+        if entry.stale && entry.weather.is_some() {
+            if entry.updated.is_empty() {
+                "刷新失败".to_string()
+            } else {
+                format!("刷新失败 · {}", entry.updated)
+            }
+        } else {
+            entry.updated.clone()
+        }
+    }
+
+    fn active_status(&self) -> String {
+        if let Some(entry) = self.active_entry() {
+            if !entry.status.is_empty() {
+                return entry.status.clone();
+            }
+            if let Some(loc) = self.cfg.current() {
+                return format!("正在获取 {} 天气…", loc.city);
+            }
+        }
+        self.global_status.clone()
+    }
+
+    fn entry_view(&self, index: usize) -> (Option<Weather>, String, String) {
+        let label = if index == self.cfg.active_city {
+            self.active_label()
+        } else if let Some(e) = self.entries.get(index) {
+            if e.stale && e.weather.is_some() {
+                if e.updated.is_empty() {
+                    "刷新失败".to_string()
+                } else {
+                    format!("刷新失败 · {}", e.updated)
+                }
+            } else {
+                e.updated.clone()
+            }
+        } else {
+            String::new()
+        };
+        let weather = self.entries.get(index).and_then(|e| e.weather.clone());
+        let status = self
+            .entries
+            .get(index)
+            .filter(|e| !e.status.is_empty())
+            .map(|e| e.status.clone())
+            .unwrap_or_else(|| {
+                self.cfg
+                    .cities
+                    .get(index)
+                    .map(|loc| format!("正在获取 {} 天气…", loc.city))
+                    .unwrap_or_else(|| self.global_status.clone())
+            });
+        (weather, status, label)
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>) {
+        self.notice = Some((msg.into(), Instant::now()));
+    }
 }
 
 thread_local! {
@@ -261,20 +393,262 @@ fn present_cached() -> bool {
     canvas.is_some_and(|c| c.present(hwnd, x, y))
 }
 
-fn redraw() {
-    let (gp, canvas, frost, weather, status, scale, label) = with_app(|a| {
-        let label = if a.stale && a.weather.is_some() {
-            format!("刷新失败 · {}", a.updated)
-        } else {
-            a.updated.clone()
-        };
-        (a.gp.clone(), a.canvas.clone(), a.frost.clone(), a.weather.clone(),
-         a.status.clone(), sizing::scale(a.dpi, a.cfg.zoom), label)
+fn rebuild_backdrop() {
+    let (frost, canvas, scale) = with_app(|a| {
+        (a.frost.clone(), a.canvas.clone(), sizing::scale(a.dpi, a.cfg.zoom))
     });
     if let Some(c) = canvas {
-        draw_widget(&gp, &c, weather.as_ref(), &status, scale, &label);
-        c.composite(&frost, scale);
+        let bd = Rc::new(Backdrop::build(&frost, c.w, c.h, scale));
+        with_app(|a| a.backdrop = Some(bd));
+    }
+}
+
+fn relayout_top_bar(snap_scroll: bool) {
+    let (gp, canvas, names, active, scale) = with_app(|a| {
+        let names: Vec<String> = a.cfg.cities.iter().map(|c| c.city.clone()).collect();
+        (a.gp.clone(), a.canvas.clone(), names, a.cfg.active_city, sizing::scale(a.dpi, a.cfg.zoom))
+    });
+    if let Some(c) = canvas {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let layout = layout_top_bar(&gp, &c, &refs, scale);
+        with_app(|a| {
+            let target = layout.target_scroll(active);
+            a.top_bar = layout;
+            if snap_scroll {
+                a.scroll_x = target;
+            }
+        });
+    }
+}
+
+/// 把某个城市的主体单独渲染到画布并抓一份直通 ARGB 快照。
+fn snapshot_body(weather: Option<&Weather>, status: &str, label: &str) -> Option<Vec<u8>> {
+    let (gp, canvas, scale) = with_app(|a| {
+        (a.gp.clone(), a.canvas.clone(), sizing::scale(a.dpi, a.cfg.zoom))
+    });
+    let c = canvas?;
+    c.clear(&gp);
+    draw_body(&gp, &c, weather, status, scale, label);
+    Some(c.snapshot_argb())
+}
+
+fn redraw() {
+    let is_anim = with_app(|a| a.transition.is_some());
+    if is_anim {
+        redraw_transition();
+        return;
+    }
+    let (gp, canvas, backdrop, layout, active, scroll_x, hover, weather, status, scale, label) =
+        with_app(|a| {
+            let weather = a.active_entry().and_then(|e| e.weather.clone());
+            let status = a.active_status();
+            let label = a.active_label();
+            (
+                a.gp.clone(),
+                a.canvas.clone(),
+                a.backdrop.clone(),
+                a.top_bar.clone(),
+                a.cfg.active_city,
+                a.scroll_x,
+                a.hover,
+                weather,
+                status,
+                sizing::scale(a.dpi, a.cfg.zoom),
+                label,
+            )
+        });
+    if let (Some(c), Some(bd)) = (canvas, backdrop) {
+        let bar = TopBarState {
+            layout: &layout,
+            active,
+            pill_span: layout.active_pill_span(active),
+            scroll_x,
+            hover,
+            empty_label: "天气",
+        };
+        draw_widget(&gp, &c, &bar, weather.as_ref(), &status, scale, &label);
+        c.composite_backdrop(&bd);
         present_cached();
+    }
+}
+
+fn redraw_transition() {
+    let frame = with_app(|a| {
+        let tr = a.transition.as_ref()?;
+        let progress = tr.progress();
+        let ease = ease_out_cubic(progress);
+        let pill = tr.current_pill(ease);
+        let scroll = tr.current_scroll(ease);
+        a.scroll_x = scroll;
+        let scale = sizing::scale(a.dpi, a.cfg.zoom);
+        let (out_dx, in_dx, out_alpha, in_alpha) = transition_params(progress, tr.dir, scale);
+        Some((
+            a.gp.clone(),
+            a.canvas.clone()?,
+            a.backdrop.clone()?,
+            a.top_bar.clone(),
+            a.cfg.active_city,
+            pill,
+            scroll,
+            a.hover,
+            tr.from_body.clone(),
+            tr.to_body.clone(),
+            out_dx,
+            in_dx,
+            out_alpha,
+            in_alpha,
+            scale,
+        ))
+    });
+    let Some((
+        gp,
+        c,
+        bd,
+        layout,
+        active,
+        pill,
+        scroll_x,
+        hover,
+        from_body,
+        to_body,
+        out_dx,
+        in_dx,
+        out_alpha,
+        in_alpha,
+        scale,
+    )) = frame
+    else {
+        return;
+    };
+
+    c.clear(&gp);
+    c.blend_body(&from_body, &to_body, out_dx, in_dx, out_alpha, in_alpha, scale);
+    let bar = TopBarState {
+        layout: &layout,
+        active,
+        pill_span: pill,
+        scroll_x,
+        hover,
+        empty_label: "天气",
+    };
+    draw_chrome(&gp, &c, &bar, scale);
+    c.composite_backdrop(&bd);
+    present_cached();
+}
+
+/// 若正在动画中，抓出当前这一帧混合后的主体像素，支持连续快速切换无缝衔接。
+fn capture_current_body() -> Option<(Vec<u8>, Option<(f32, f32)>, f32)> {
+    let mid = with_app(|a| {
+        let tr = a.transition.as_ref()?;
+        let progress = tr.progress();
+        let ease = ease_out_cubic(progress);
+        let scale = sizing::scale(a.dpi, a.cfg.zoom);
+        let (out_dx, in_dx, out_a, in_a) = transition_params(progress, tr.dir, scale);
+        Some((
+            a.gp.clone(),
+            a.canvas.clone()?,
+            tr.from_body.clone(),
+            tr.to_body.clone(),
+            out_dx,
+            in_dx,
+            out_a,
+            in_a,
+            tr.current_pill(ease),
+            tr.current_scroll(ease),
+            scale,
+        ))
+    });
+    if let Some((gp, c, from_b, to_b, out_dx, in_dx, out_a, in_a, pill, scroll, scale)) = mid {
+        c.clear(&gp);
+        c.blend_body(&from_b, &to_b, out_dx, in_dx, out_a, in_a, scale);
+        return Some((c.snapshot_argb(), pill, scroll));
+    }
+
+    let (active, pill, scroll, wx, status, label) = with_app(|a| {
+        let idx = a.cfg.active_city;
+        let (wx, status, label) = a.entry_view(idx);
+        (idx, a.top_bar.active_pill_span(idx), a.scroll_x, wx, status, label)
+    });
+    let _ = active;
+    let body = snapshot_body(wx.as_ref(), &status, &label)?;
+    Some((body, pill, scroll))
+}
+
+unsafe fn start_transition_from(
+    hwnd: HWND,
+    from_body: Vec<u8>,
+    from_pill: Option<(f32, f32)>,
+    from_scroll: f32,
+    dir: f32,
+) {
+    let (to_wx, to_status, to_label, to_pill, to_scroll) = with_app(|a| {
+        let idx = a.cfg.active_city;
+        let (wx, status, label) = a.entry_view(idx);
+        (
+            wx,
+            status,
+            label,
+            a.top_bar.active_pill_span(idx),
+            a.top_bar.target_scroll(idx),
+        )
+    });
+    let Some(to_body) = snapshot_body(to_wx.as_ref(), &to_status, &to_label) else {
+        redraw();
+        return;
+    };
+    with_app(|a| {
+        a.transition = Some(Transition {
+            started: Instant::now(),
+            duration_ms: ANIM_DURATION_MS,
+            dir,
+            from_pill,
+            to_pill,
+            from_scroll,
+            to_scroll,
+            from_body,
+            to_body,
+        });
+    });
+    SetTimer(hwnd, IDT_ANIM, 16, std::ptr::null_mut());
+    redraw_transition();
+}
+
+unsafe fn tick_animation(hwnd: HWND) {
+    let done = with_app(|a| match &a.transition {
+        Some(tr) => tr.progress() >= 1.0,
+        None => true,
+    });
+    if done {
+        KillTimer(hwnd, IDT_ANIM);
+        with_app(|a| {
+            a.transition = None;
+            a.scroll_x = a.top_bar.target_scroll(a.cfg.active_city);
+        });
+        redraw();
+    } else {
+        redraw_transition();
+    }
+}
+
+unsafe fn cancel_animation(hwnd: HWND) {
+    KillTimer(hwnd, IDT_ANIM);
+    with_app(|a| {
+        a.transition = None;
+        a.scroll_x = a.top_bar.target_scroll(a.cfg.active_city);
+    });
+}
+
+/// 动画中途若目标城市的新天气刚返回，及时刷新 to_body 让过渡末尾即呈现最新数据。
+fn refresh_transition_target() {
+    let active = with_app(|a| a.transition.is_some().then_some(a.cfg.active_city));
+    let Some(idx) = active else { return };
+    let (wx, status, label) = with_app(|a| a.entry_view(idx));
+    if let Some(to_body) = snapshot_body(wx.as_ref(), &status, &label) {
+        with_app(|a| {
+            if let Some(tr) = a.transition.as_mut() {
+                tr.to_body = to_body;
+            }
+        });
     }
 }
 
@@ -283,6 +657,7 @@ fn resample_bg() {
     let gp = with_app(|a| a.gp.clone());
     let frost = sample(&gp, x, y, w, h);
     with_app(|a| a.frost = Rc::new(frost));
+    rebuild_backdrop();
 }
 
 // 先创建新画布，失败时保留原尺寸。缩放过程中复用壁纸颜色网格。
@@ -298,12 +673,13 @@ unsafe fn resize(hwnd: HWND, dpi: u32, zoom: i32, fixed: Option<(Corner, POINT)>
     } else {
         zoom
     };
-    let Some(gp) = with_app(|a| {
-        (a.dpi != dpi || a.cfg.zoom != zoom).then(|| a.gp.clone())
-    }) else { return false };
+    let Some(gp) = with_app(|a| (a.dpi != dpi || a.cfg.zoom != zoom).then(|| a.gp.clone())) else {
+        return false;
+    };
     let scale = sizing::scale(dpi, zoom);
     let (w, h) = sizing::size(scale);
     let Some(canvas) = Canvas::new(&gp, w, h) else { return false };
+    cancel_animation(hwnd);
     let old = with_app(|a| {
         a.dpi = dpi;
         a.cfg.zoom = zoom;
@@ -315,78 +691,322 @@ unsafe fn resize(hwnd: HWND, dpi: u32, zoom: i32, fixed: Option<(Corner, POINT)>
         a.canvas.replace(Rc::new(canvas))
     });
     drop(old);
+    rebuild_backdrop();
+    relayout_top_bar(true);
     true
 }
 
-fn spawn_fetch() {
-    request_weather(None, false);
-}
-
-fn request_weather(city: Option<String>, changed: bool) {
+/// 刷新全部已保存城市（优先拉取当前城市，其余城市在后台静默预热缓存）。
+fn spawn_refresh_all(force: bool) {
     let job = with_app(|a| {
-        if !a.requests.begin(city, changed) {
+        if a.batch_active && !force {
             return None;
         }
-        Some((a.hwnd as isize, a.tx.clone(), a.cfg.clone(), a.requests.city.clone()))
+        a.batch_active = true;
+        let gen = a.fetch_gen;
+        let active = a.cfg.active_city;
+        let mut order = Vec::with_capacity(a.cfg.cities.len());
+        if !a.cfg.cities.is_empty() {
+            let idx = active.min(a.cfg.cities.len() - 1);
+            order.push(a.cfg.cities[idx].clone());
+            for i in 0..a.cfg.cities.len() {
+                if i != idx {
+                    order.push(a.cfg.cities[i].clone());
+                }
+            }
+        }
+        Some((a.hwnd as isize, a.tx.clone(), gen, a.cfg.fahrenheit, order))
     });
-    let Some((hwnd, tx, cfg, city)) = job else { return };
+    let Some((hwnd, tx, gen, fahrenheit, order)) = job else { return };
+
     std::thread::spawn(move || {
-        let result = fetch_weather(&cfg, city);
-        if tx.send(result).is_ok() {
-            // 消息仅作唤醒，不经 LPARAM 传递或解引用堆指针。
+        if order.is_empty() {
+            let result = (|| {
+                let (name, lat, lon) = weather::locate_by_ip().map_err(|e| format!("定位失败：{e}"))?;
+                let city = weather::localize_name(&name, lat, lon).unwrap_or(name);
+                let wx = weather::fetch(lat, lon, fahrenheit)
+                    .map_err(|e| format!("天气获取失败：{e}"))?;
+                Ok((Location { city, lat, lon }, wx))
+            })();
+            let _ = tx.send(FetchMsg::Initial { gen, result });
+            let _ = tx.send(FetchMsg::BatchDone { gen });
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
+            return;
+        }
+
+        for loc in order {
+            let result = weather::fetch(loc.lat, loc.lon, fahrenheit)
+                .map_err(|e| format!("天气获取失败：{e}"));
+            let _ = tx.send(FetchMsg::CityWeather { gen, loc, result });
             unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
         }
+        let _ = tx.send(FetchMsg::BatchDone { gen });
+        unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
     });
 }
 
-fn fetch_weather(cfg: &config::Config, city: Option<String>) -> FetchResult {
-    let (name, lat, lon) = if let Some(name) = city {
-        weather::geocode(&name).map_err(|e| format!("未找到该城市：{e}"))?
-    } else if cfg.has_loc {
-        (cfg.city.clone(), cfg.lat, cfg.lon)
-    } else {
-        let (name, lat, lon) = weather::locate_by_ip().map_err(|e| format!("定位失败：{e}"))?;
-        (weather::localize_name(&name, lat, lon).unwrap_or(name), lat, lon)
+/// 单独刷新指定城市（切换到一个尚未加载或已过期的城市时调用）。
+fn spawn_fetch_city(index: usize) {
+    let job = with_app(|a| {
+        let loc = a.cfg.cities.get(index)?.clone();
+        Some((a.hwnd as isize, a.tx.clone(), a.fetch_gen, a.cfg.fahrenheit, loc))
+    });
+    let Some((hwnd, tx, gen, fahrenheit, loc)) = job else { return };
+    std::thread::spawn(move || {
+        let result = weather::fetch(loc.lat, loc.lon, fahrenheit)
+            .map_err(|e| format!("天气获取失败：{e}"));
+        let _ = tx.send(FetchMsg::CityWeather { gen, loc, result });
+        unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
+    });
+}
+
+/// 异步地理编码并添加新城市。
+fn spawn_add_city(name: String) {
+    let job = with_app(|a| {
+        a.set_notice(format!("正在查询 {}…", name));
+        (a.hwnd as isize, a.tx.clone(), a.fetch_gen, a.cfg.fahrenheit)
+    });
+    redraw();
+    let (hwnd, tx, gen, fahrenheit) = job;
+    std::thread::spawn(move || {
+        let result = (|| {
+            let (city, lat, lon) = weather::geocode(&name).map_err(|e| format!("未找到：{}", e))?;
+            let wx = weather::fetch(lat, lon, fahrenheit)
+                .map_err(|e| format!("天气获取失败：{e}"))?;
+            Ok((Location { city, lat, lon }, wx))
+        })();
+        let _ = tx.send(FetchMsg::AddedCity { gen, result });
+        unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
+    });
+}
+
+unsafe fn switch_to_city(hwnd: HWND, target: usize, forced_dir: Option<f32>) {
+    let info = with_app(|a| {
+        let count = a.cfg.cities.len();
+        if count <= 1 || target >= count || target == a.cfg.active_city {
+            return None;
+        }
+        let dir = forced_dir.unwrap_or_else(|| if target > a.cfg.active_city { 1.0 } else { -1.0 });
+        Some(dir)
+    });
+    let Some(dir) = info else { return };
+
+    let Some((from_body, from_pill, from_scroll)) = capture_current_body() else {
+        return;
     };
-    weather::fetch(lat, lon, &name, cfg.fahrenheit).map_err(|e| format!("天气获取失败：{e}"))
+
+    let (cfg, icon, need_fetch) = with_app(|a| {
+        a.cfg.active_city = target;
+        a.sync_entries();
+        let entry = &a.entries[target];
+        let icon = entry.weather.as_ref().map(|wx| code_to_icon(wx.current.code, wx.current.is_day));
+        let need_fetch = entry.weather.is_none()
+            || entry.stale
+            || entry.fetched_at.is_none_or(|t| t.elapsed() >= CACHE_TTL);
+        (a.cfg.clone(), icon, need_fetch)
+    });
+    config::save(&cfg);
+    if let Some(ic) = icon {
+        tray_update_icon(ic);
+    }
+    start_transition_from(hwnd, from_body, from_pill, from_scroll, dir);
+    if need_fetch {
+        spawn_fetch_city(target);
+    }
+}
+
+unsafe fn remove_city_at(hwnd: HWND, index: usize) {
+    let check = with_app(|a| {
+        if a.cfg.cities.len() <= 1 || index >= a.cfg.cities.len() {
+            return None;
+        }
+        Some((a.cfg.cities[index].city.clone(), index == a.cfg.active_city))
+    });
+    let Some((removed_name, was_active)) = check else { return };
+
+    let snap = if was_active { capture_current_body() } else { None };
+    let (cfg, icon) = with_app(|a| {
+        a.cfg.remove_city(index);
+        if index < a.entries.len() {
+            a.entries.remove(index);
+        }
+        a.sync_entries();
+        a.hover = None;
+        a.set_notice(format!("已移除 {}", removed_name));
+        let icon = a
+            .active_entry()
+            .and_then(|e| e.weather.as_ref())
+            .map(|wx| code_to_icon(wx.current.code, wx.current.is_day));
+        (a.cfg.clone(), icon)
+    });
+    config::save(&cfg);
+    relayout_top_bar(!was_active);
+    if let Some(ic) = icon {
+        tray_update_icon(ic);
+    }
+    if was_active {
+        if let Some((from_body, from_pill, from_scroll)) = snap {
+            start_transition_from(hwnd, from_body, from_pill, from_scroll, -1.0);
+            return;
+        }
+    }
+    redraw();
 }
 
 unsafe fn receive_weather(hwnd: HWND) {
-    let Some(result) = with_app(|a| a.rx.try_recv().ok()) else { return };
-    if !with_app(|a| a.requests.finish()) {
-        spawn_fetch();
-        return;
+    let mut need_redraw = false;
+    let mut next_timer: Option<u32> = None;
+
+    while let Some(msg) = with_app(|a| a.rx.try_recv().ok()) {
+        match msg {
+            FetchMsg::BatchDone { gen } => {
+                with_app(|a| {
+                    if gen == a.fetch_gen {
+                        a.batch_active = false;
+                    }
+                });
+            }
+            FetchMsg::Initial { gen, result } => {
+                if with_app(|a| gen != a.fetch_gen) {
+                    continue;
+                }
+                match result {
+                    Ok((loc, wx)) => {
+                        let icon = code_to_icon(wx.current.code, wx.current.is_day);
+                        let updated = now_label();
+                        let cfg = with_app(|a| {
+                            a.cfg.upsert_city(loc);
+                            a.sync_entries();
+                            let idx = a.cfg.active_city;
+                            a.entries[idx] = CityEntry {
+                                weather: Some(wx),
+                                updated,
+                                stale: false,
+                                status: String::new(),
+                                fetched_at: Some(Instant::now()),
+                            };
+                            a.global_status.clear();
+                            a.cfg.clone()
+                        });
+                        config::save(&cfg);
+                        relayout_top_bar(true);
+                        tray_update_icon(icon);
+                        next_timer = Some(20 * 60_000);
+                        need_redraw = true;
+                    }
+                    Err(e) => {
+                        dbg(&e);
+                        with_app(|a| a.global_status = e);
+                        next_timer = Some(120_000);
+                        need_redraw = true;
+                    }
+                }
+            }
+            FetchMsg::CityWeather { gen, loc, result } => {
+                if with_app(|a| gen != a.fetch_gen) {
+                    continue;
+                }
+                let updated = now_label();
+                let outcome = with_app(|a| {
+                    let idx = a
+                        .cfg
+                        .cities
+                        .iter()
+                        .position(|c| c.same_place(&loc) || c.city == loc.city)?;
+                    a.sync_entries();
+                    let is_active = idx == a.cfg.active_city;
+                    match result {
+                        Ok(wx) => {
+                            let icon = code_to_icon(wx.current.code, wx.current.is_day);
+                            a.entries[idx] = CityEntry {
+                                weather: Some(wx),
+                                updated,
+                                stale: false,
+                                status: String::new(),
+                                fetched_at: Some(Instant::now()),
+                            };
+                            Some((is_active, Some(icon), 20 * 60_000u32))
+                        }
+                        Err(e) => {
+                            dbg(&e);
+                            a.entries[idx].stale = true;
+                            a.entries[idx].status = e;
+                            Some((is_active, None, 120_000u32))
+                        }
+                    }
+                });
+                if let Some((is_active, icon, delay)) = outcome {
+                    if is_active {
+                        if let Some(ic) = icon {
+                            tray_update_icon(ic);
+                        }
+                        next_timer = Some(delay);
+                        refresh_transition_target();
+                        need_redraw = true;
+                    }
+                }
+            }
+            FetchMsg::AddedCity { gen, result } => {
+                if with_app(|a| gen != a.fetch_gen) {
+                    continue;
+                }
+                match result {
+                    Ok((loc, wx)) => {
+                        let had_cities = with_app(|a| !a.cfg.cities.is_empty());
+                        let old_idx = with_app(|a| a.cfg.active_city);
+                        let snap = if had_cities { capture_current_body() } else { None };
+
+                        let icon = code_to_icon(wx.current.code, wx.current.is_day);
+                        let updated = now_label();
+                        let (cfg, new_idx) = with_app(|a| {
+                            let (idx, added) = a.cfg.upsert_city(loc);
+                            if added {
+                                if idx == a.entries.len() {
+                                    a.entries.push(CityEntry::default());
+                                }
+                            }
+                            a.sync_entries();
+                            a.entries[idx] = CityEntry {
+                                weather: Some(wx),
+                                updated,
+                                stale: false,
+                                status: String::new(),
+                                fetched_at: Some(Instant::now()),
+                            };
+                            a.notice = None;
+                            (a.cfg.clone(), idx)
+                        });
+                        config::save(&cfg);
+                        let will_animate = snap.is_some() && new_idx != old_idx;
+                        relayout_top_bar(!will_animate);
+                        tray_update_icon(icon);
+                        next_timer = Some(20 * 60_000);
+                        if will_animate {
+                            if let Some((from_body, from_pill, from_scroll)) = snap {
+                                let dir = if new_idx > old_idx { 1.0 } else { -1.0 };
+                                start_transition_from(hwnd, from_body, from_pill, from_scroll, dir);
+                                need_redraw = false;
+                                continue;
+                            }
+                        }
+                        need_redraw = true;
+                    }
+                    Err(e) => {
+                        dbg(&e);
+                        with_app(|a| a.set_notice(e));
+                        need_redraw = true;
+                    }
+                }
+            }
+        }
     }
-    let delay = match result {
-        Ok(wx) => {
-            let icon = code_to_icon(wx.current.code, wx.current.is_day);
-            let updated = now_label();
-            let cfg = with_app(|a| {
-                a.cfg.city = wx.city.clone();
-                a.cfg.lat = wx.lat;
-                a.cfg.lon = wx.lon;
-                a.cfg.has_loc = true;
-                a.weather = Some(wx);
-                a.updated = updated;
-                a.stale = false;
-                a.status.clear();
-                a.cfg.clone()
-            });
-            config::save(&cfg);
-            tray_update_icon(icon);
-            20 * 60_000
-        }
-        Err(e) => {
-            dbg(&e);
-            with_app(|a| {
-                a.stale = true;
-                a.status = e;
-            });
-            120_000
-        }
-    };
-    SetTimer(hwnd, IDT_FETCH, delay, std::ptr::null_mut());
-    redraw();
+
+    if let Some(delay) = next_timer {
+        SetTimer(hwnd, IDT_FETCH, delay, std::ptr::null_mut());
+    }
+    if need_redraw {
+        redraw();
+    }
 }
 
 /// 桌面层窗口类名（壁纸 / 桌面图标 / 系统背板）。小组件要浮在它们之上、其它应用窗口之下。
@@ -450,9 +1070,6 @@ unsafe fn is_empty_rect(hwnd: HWND) -> bool {
     r.right - r.left <= 0 || r.bottom - r.top <= 0
 }
 
-/// 只收集「真正会盖住桌面」的窗口：可见、未最小化、未被 DWM 隐藏、有面积。
-/// 最小化 / cloaked / 零尺寸窗口虽然 IsWindowVisible 为真，但不会遮挡任何东西，
-/// 若把它们算进 Z 序会打断桌面层判定，导致小组件被压到壁纸下面。
 unsafe extern "system" fn scan_z(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let s = &mut *(lparam as *mut ZScan);
     if hwnd == s.self_hwnd || IsWindowVisible(hwnd) == 0 {
@@ -479,7 +1096,6 @@ struct ZDump {
     lines: Vec<String>,
 }
 
-/// 诊断用：把当前所有可见顶层窗口按 Z 序（自顶向下）连同标志位写到文件
 unsafe extern "system" fn dump_z_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let d = &mut *(lparam as *mut ZDump);
     if IsWindowVisible(hwnd) == 0 {
@@ -504,27 +1120,10 @@ unsafe extern "system" fn dump_z_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
-/// 覆盖层类名：全屏但视觉透明/点击穿透，不真正遮挡组件。
-///
-/// `CEF-OSC-WIDGET`（NVIDIA GeForce Overlay）实测 rect 覆盖整个屏幕，
-/// 若按矩形相交判定会永远认为「组件被盖住」，导致置顶永远不生效。
 fn is_overlay_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "CEF-OSC-WIDGET" // NVIDIA GeForce Overlay / ShadowPlay
-    )
+    matches!(cls, "CEF-OSC-WIDGET")
 }
 
-/// 找出所有**真正盖住组件**的应用窗口，按 Z 序自顶向下返回。
-///
-/// 判定必须看矩形是否相交：任务栏 Shell_TrayWnd、
-/// 截图/同步工具的 15x15 占位窗口等虽然常驻在 Z 序上方，但根本不覆盖组件区域。
-///
-/// **必须扫整个 Z 序而不是只扫自己上方**：置顶后组件排在所有窗口之上，
-/// 新打开的应用窗口会落在组件**下方**，只看上方会漏判，
-/// 表现为「置顶后组件反过来盖住新开的窗口」。
-///
-/// 不用 `WindowFromPoint`：逐像素透明的分层窗口命中测试不可靠（会穿透到 Progman）。
 unsafe fn covering_windows(self_hwnd: HWND) -> Vec<HWND> {
     let (ax0, ay0, w, h) = geometry();
     let (ax1, ay1) = (ax0 + w, ay0 + h);
@@ -548,9 +1147,6 @@ unsafe fn covering_windows(self_hwnd: HWND) -> Vec<HWND> {
     out
 }
 
-/// 桌面露出时临时置顶，存在遮挡时降到最下方的遮挡应用之后。
-/// 连续三次检测一致才切换，避免 Win+D 动画期间反复跳动。
-/// 每四次检查重申位置，只提交缓存，不重新排版或预乘像素。
 unsafe fn apply_show_desktop_layer(self_hwnd: HWND, initial: bool) {
     let covers = covering_windows(self_hwnd);
     let covered = !covers.is_empty();
@@ -561,14 +1157,13 @@ unsafe fn apply_show_desktop_layer(self_hwnd: HWND, initial: bool) {
         TOPMOST_ON = want_top;
     } else if want_top == TOPMOST_ON {
         LAYER_STREAK = 0;
-        // 状态已对：低频重申，防别的窗口把组件挤下去
         if LAYER_TICK % 4 != 0 {
             return;
         }
     } else {
         LAYER_STREAK = LAYER_STREAK.saturating_add(1);
         if LAYER_STREAK < 3 {
-            return; // 瞬态，等它稳定
+            return;
         }
         LAYER_STREAK = 0;
         TOPMOST_ON = want_top;
@@ -583,7 +1178,6 @@ unsafe fn apply_show_desktop_layer(self_hwnd: HWND, initial: bool) {
     if TOPMOST_ON {
         SetWindowPos(self_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     } else if let Some(&lowest) = covers.last() {
-        // hWndInsertAfter 位于组件上方。不能传入桌面窗口，否则组件会落到壁纸下。
         if GetWindowLongPtrW(self_hwnd, -20) as DWORD & WS_EX_TOPMOST != 0 {
             SetWindowPos(self_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         }
@@ -623,8 +1217,6 @@ unsafe fn self_check(hwnd: HWND, verbose: bool) {
     }
 }
 
-/// WinEvent 回调：前台切换 / 窗口显示隐藏 / Z 序重排时，立刻重新贴回桌面层。
-/// 回调里不直接调 SetWindowPos（会重入），改为给自己投一条消息。
 unsafe extern "system" fn win_event_proc(_hook: HWND, _event: DWORD, _hwnd: HWND, _obj: LONG, _child: LONG, _thread: DWORD, _time: DWORD) {
     let hwnd = APP.with_borrow(|slot| slot.as_ref().map(|a| a.hwnd));
     if let Some(hwnd) = hwnd {
@@ -659,7 +1251,6 @@ unsafe fn install_win_event_hook() {
     }
 }
 
-/// 启动/改分辨率后：把窗口整个夹回所在显示器的工作区，避免一半在屏外
 unsafe fn clamp_to_screen(save_always: bool) {
     let (x, y, w, h) = geometry();
     let pt = POINT { x: x.saturating_add(w / 2), y: y.saturating_add(h / 2) };
@@ -721,57 +1312,111 @@ unsafe fn snap_to_edges(hwnd: HWND) {
 }
 
 unsafe fn handle_cmd(id: usize) {
+    let hwnd = with_app(|a| a.hwnd);
+    if (IDM_CITY_BASE..IDM_CITY_BASE + config::MAX_CITIES).contains(&id) {
+        switch_to_city(hwnd, id - IDM_CITY_BASE, None);
+        return;
+    }
+    if (IDM_REMOVE_BASE..IDM_REMOVE_BASE + config::MAX_CITIES).contains(&id) {
+        remove_city_at(hwnd, id - IDM_REMOVE_BASE);
+        return;
+    }
     match id {
-        IDM_REFRESH => spawn_fetch(),
+        IDM_REFRESH => spawn_refresh_all(true),
         IDM_ORIGINAL_SIZE => {
-            let (hwnd, dpi) = with_app(|a| (a.hwnd, a.dpi));
+            let dpi = with_app(|a| a.dpi);
             if resize(hwnd, dpi, 100, None) {
                 clamp_to_screen(true);
                 resample_bg();
                 redraw();
             }
         }
-        IDM_CITY => open_city_dialog(),
+        IDM_ADD_CITY => open_city_dialog(),
+        IDM_REMOVE_CURRENT => {
+            let idx = with_app(|a| a.cfg.active_city);
+            remove_city_at(hwnd, idx);
+        }
         IDM_UNIT => {
             let cfg = with_app(|a| {
                 a.cfg.fahrenheit = !a.cfg.fahrenheit;
+                a.fetch_gen = a.fetch_gen.wrapping_add(1);
+                a.batch_active = false;
+                for e in &mut a.entries {
+                    e.stale = true;
+                    e.fetched_at = None;
+                }
                 a.cfg.clone()
             });
             config::save(&cfg);
-            request_weather(None, true);
+            spawn_refresh_all(true);
         }
         IDM_AUTOSTART => {
             let on = !autostart::is_enabled();
             let ok = autostart::set_enabled(on);
             dbg(&format!("autostart -> {} ok={}", on, ok));
-            let status = if !ok {
-                "设置开机自启失败".to_string()
+            let msg = if !ok {
+                "设置开机自启失败"
             } else if on {
-                "已开启开机自启".to_string()
+                "已开启开机自启"
             } else {
-                "已关闭开机自启".to_string()
+                "已关闭开机自启"
             };
-            with_app(|a| a.status = status);
+            with_app(|a| a.set_notice(msg));
             redraw();
         }
         IDM_EXIT => {
-            DestroyWindow(with_app(|a| a.hwnd));
+            DestroyWindow(hwnd);
         }
         _ => {}
     }
 }
 
-unsafe fn show_menu() {
-    let (hwnd, fahrenheit) = with_app(|a| (a.hwnd, a.cfg.fahrenheit));
+unsafe fn show_menu(clicked_city: Option<usize>) {
+    let (hwnd, fahrenheit, cities, active) = with_app(|a| {
+        let names: Vec<String> = a.cfg.cities.iter().map(|c| c.city.clone()).collect();
+        (a.hwnd, a.cfg.fahrenheit, names, a.cfg.active_city)
+    });
     let menu = CreatePopupMenu();
+
+    if let Some(idx) = clicked_city {
+        if cities.len() > 1 {
+            if let Some(name) = cities.get(idx) {
+                let rm = w(&format!("移除「{}」", name));
+                AppendMenuW(menu, MF_STRING, IDM_REMOVE_BASE + idx, rm.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+        }
+    }
+
     let t1 = w("立即刷新");
-    let t2 = w("切换城市…");
+    let t2 = w("添加城市…");
     let t3 = w("使用华氏度");
     let t4 = w("开机自动启动");
     let original = w("恢复原始大小 (100%)");
     let t5 = w("退出");
+
     AppendMenuW(menu, MF_STRING, IDM_REFRESH, t1.as_ptr());
-    AppendMenuW(menu, MF_STRING, IDM_CITY, t2.as_ptr());
+    AppendMenuW(menu, MF_STRING, IDM_ADD_CITY, t2.as_ptr());
+
+    let mut sub = NULL;
+    if !cities.is_empty() {
+        sub = CreatePopupMenu();
+        for (i, name) in cities.iter().enumerate() {
+            let label = w(name);
+            let flag = MF_STRING | if i == active { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(sub, flag, IDM_CITY_BASE + i, label.as_ptr());
+        }
+        if cities.len() > 1 {
+            AppendMenuW(sub, MF_SEPARATOR, 0, std::ptr::null());
+            let cur = cities.get(active).map(String::as_str).unwrap_or("");
+            let rm_cur = w(&format!("移除当前城市（{}）", cur));
+            AppendMenuW(sub, MF_STRING, IDM_REMOVE_CURRENT, rm_cur.as_ptr());
+        }
+        let sub_title = w(&format!("城市列表 ({})", cities.len()));
+        AppendMenuW(menu, MF_POPUP, sub as usize, sub_title.as_ptr());
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, IDM_ORIGINAL_SIZE, original.as_ptr());
     AppendMenuW(
         menu,
@@ -793,6 +1438,7 @@ unsafe fn show_menu() {
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
     DestroyMenu(menu);
+    let _ = sub; // DestroyMenu 会递归释放子菜单
     if cmd != 0 {
         handle_cmd(cmd as usize);
     }
@@ -874,6 +1520,9 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 }
 
 unsafe fn open_city_dialog() {
+    if with_app(|a| a.hover.take().is_some()) {
+        redraw();
+    }
     let owner = with_app(|a| a.hwnd);
     let hinst = GetModuleHandleW(std::ptr::null());
     let cls = w("WxCityDlg");
@@ -886,7 +1535,7 @@ unsafe fn open_city_dialog() {
         hInstance: hinst,
         hIcon: LoadIconW(NULL, IDI_APPLICATION as LPCWSTR),
         hCursor: LoadCursorW(NULL, IDC_ARROW as LPCWSTR),
-        hbrBackground: 16 as HBRUSH, // COLOR_BTNFACE + 1
+        hbrBackground: 16 as HBRUSH,
         lpszMenuName: std::ptr::null(),
         lpszClassName: cls.as_ptr(),
         hIconSm: NULL,
@@ -895,9 +1544,9 @@ unsafe fn open_city_dialog() {
 
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
-    let dw = 380;
-    let dh = 170;
-    let title = w("切换城市");
+    let dw = 400;
+    let dh = 172;
+    let title = w("添加城市");
     let dlg = CreateWindowExW(
         WS_EX_TOPMOST,
         cls.as_ptr(),
@@ -919,7 +1568,7 @@ unsafe fn open_city_dialog() {
     let static_cls = w("STATIC");
     let edit_cls = w("EDIT");
     let btn_cls = w("BUTTON");
-    let hint = w("城市名称（支持中文，如：苏州 / 上海）");
+    let hint = w("城市或地区名称（支持中文，如：苏州 / 上海 / 东京）");
     CreateWindowExW(
         0,
         static_cls.as_ptr(),
@@ -927,7 +1576,7 @@ unsafe fn open_city_dialog() {
         WS_CHILD | WS_VISIBLE,
         16,
         14,
-        340,
+        360,
         20,
         dlg,
         NULL,
@@ -942,21 +1591,21 @@ unsafe fn open_city_dialog() {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         16,
         42,
-        340,
+        360,
         26,
         dlg,
         DLG_EDIT_ID as HMENU,
         hinst,
         std::ptr::null_mut(),
     );
-    let ok = w("确定");
+    let ok = w("添加");
     let cancel = w("取消");
     CreateWindowExW(
         0,
         btn_cls.as_ptr(),
         ok.as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        172,
+        192,
         88,
         88,
         30,
@@ -970,7 +1619,7 @@ unsafe fn open_city_dialog() {
         btn_cls.as_ptr(),
         cancel.as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        268,
+        288,
         88,
         88,
         30,
@@ -1005,9 +1654,7 @@ unsafe fn open_city_dialog() {
     if let Some(name) = DLG_RESULT.take() {
         let name = name.trim().to_string();
         if !name.is_empty() {
-            with_app(|a| a.status = format!("正在查询 {}…", name));
-            redraw();
-            request_weather(Some(name), true);
+            spawn_add_city(name);
         }
     }
 }
@@ -1021,12 +1668,41 @@ fn screen_point(a: &App, p: POINT) -> POINT {
     POINT { x: a.x + p.x, y: a.y + p.y }
 }
 
+fn hit_top_bar(a: &App, p: POINT) -> Option<BarHit> {
+    let scale = sizing::scale(a.dpi, a.cfg.zoom);
+    a.top_bar.hit(p.x as f32 / scale, p.y as f32 / scale, a.scroll_x)
+}
+
 unsafe fn primary_button_down() -> bool {
     let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
     GetAsyncKeyState(button) < 0
 }
 
+unsafe fn handle_bar_click(hwnd: HWND, hit: BarHit) {
+    match hit {
+        BarHit::City(i) => switch_to_city(hwnd, i, None),
+        BarHit::Prev => {
+            let next = with_app(|a| step_city_index(a.cfg.active_city, a.cfg.cities.len(), -1));
+            if let Some((idx, dir)) = next {
+                switch_to_city(hwnd, idx, Some(dir));
+            }
+        }
+        BarHit::Next => {
+            let next = with_app(|a| step_city_index(a.cfg.active_city, a.cfg.cities.len(), 1));
+            if let Some((idx, dir)) = next {
+                switch_to_city(hwnd, idx, Some(dir));
+            }
+        }
+        BarHit::Add => open_city_dialog(),
+    }
+}
+
 unsafe fn begin_drag(hwnd: HWND, offset: POINT, double_click: bool) {
+    if let Some(hit) = with_app(|a| hit_top_bar(a, offset)) {
+        handle_bar_click(hwnd, hit);
+        return;
+    }
+
     let drag = with_app(|a| {
         let scale = sizing::scale(a.dpi, a.cfg.zoom);
         if let Some(corner) = Corner::hit(offset, scale) {
@@ -1043,12 +1719,11 @@ unsafe fn begin_drag(hwnd: HWND, offset: POINT, double_click: bool) {
     if let Some(drag) = drag {
         with_app(|a| a.dragging = Some(drag));
         SetCapture(hwnd);
-        // 不激活的桌面窗口在光标离开时可能收不到鼠标消息，仅在实际按住期间补采样。
         if primary_button_down() {
             SetTimer(hwnd, IDT_DRAG, 16, std::ptr::null_mut());
         }
     } else {
-        spawn_fetch();
+        spawn_refresh_all(true);
     }
 }
 
@@ -1074,7 +1749,6 @@ unsafe fn update_drag(hwnd: HWND, point: POINT) {
 }
 
 unsafe fn finish_drag(hwnd: HWND, release: bool) {
-    // ReleaseCapture 会同步发送 WM_CAPTURECHANGED，先清空状态避免重复处理。
     let Some(drag) = with_app(|a| a.dragging.take()) else { return };
     KillTimer(hwnd, IDT_DRAG);
     if release {
@@ -1091,14 +1765,8 @@ unsafe fn finish_drag(hwnd: HWND, release: bool) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
-        WM_WINDOWPOSCHANGING => {
-            // 层级完全由 IDT_ZFAST（50ms）统一裁决，这里不再改写 Z 序 ——
-            // 旧实现在这里把 hwndInsertAfter 改回「桌面锚点」，而锚点靠扫 Z 序猜，
-            // Win+D 期间会算到壁纸层以下，正是「组件偶尔消失」的根因。
-            0
-        }
+        WM_WINDOWPOSCHANGING => 0,
         WM_APP_Z => {
-            // WinEvent 触发的即时重申；60ms 内合并，避免事件风暴
             let now = GetTickCount();
             if now.wrapping_sub(LAST_Z_TICK) >= 60 {
                 LAST_Z_TICK = now;
@@ -1109,10 +1777,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_SETCURSOR => {
             let mut p = POINT::default();
             if GetCursorPos(&mut p) != 0 {
-                let corner = with_app(|a| {
+                let (bar_hit, corner) = with_app(|a| {
                     let pos = POINT { x: p.x - a.x, y: p.y - a.y };
-                    Corner::hit(pos, sizing::scale(a.dpi, a.cfg.zoom))
+                    let bh = hit_top_bar(a, pos);
+                    let c = if bh.is_none() {
+                        Corner::hit(pos, sizing::scale(a.dpi, a.cfg.zoom))
+                    } else {
+                        None
+                    };
+                    (bh, c)
                 });
+                if bar_hit.is_some() {
+                    SetCursor(LoadCursorW(NULL, IDC_HAND as LPCWSTR));
+                    return 1;
+                }
                 if let Some(c) = corner {
                     let id = if c.left == c.top { IDC_SIZENWSE } else { IDC_SIZENESW };
                     SetCursor(LoadCursorW(NULL, id as LPCWSTR));
@@ -1126,16 +1804,78 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_MOUSEMOVE => {
-            if wparam & MK_LBUTTON != 0 {
-                update_drag(hwnd, mouse_point(lparam));
+            let pt = mouse_point(lparam);
+            if wparam & MK_LBUTTON != 0 && with_app(|a| a.dragging.is_some()) {
+                update_drag(hwnd, pt);
             } else {
-                finish_drag(hwnd, true);
+                if with_app(|a| a.dragging.is_some()) {
+                    finish_drag(hwnd, true);
+                }
+                let need_track = with_app(|a| {
+                    if !a.tracking_mouse {
+                        a.tracking_mouse = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if need_track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+                let changed = with_app(|a| {
+                    let h = hit_top_bar(a, pt);
+                    if a.hover != h {
+                        a.hover = h;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    redraw();
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let changed = with_app(|a| {
+                a.tracking_mouse = false;
+                a.hover.take().is_some()
+            });
+            if changed {
+                redraw();
             }
             0
         }
         WM_LBUTTONUP => {
-            update_drag(hwnd, mouse_point(lparam));
-            finish_drag(hwnd, true);
+            if with_app(|a| a.dragging.is_some()) {
+                update_drag(hwnd, mouse_point(lparam));
+                finish_drag(hwnd, true);
+            }
+            0
+        }
+        WM_MBUTTONUP => {
+            let hit = with_app(|a| hit_top_bar(a, mouse_point(lparam)));
+            if let Some(BarHit::City(i)) = hit {
+                remove_city_at(hwnd, i);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as i16) as i32;
+            let next = with_app(|a| {
+                let step = consume_wheel_delta(&mut a.wheel_accum, delta);
+                step_city_index(a.cfg.active_city, a.cfg.cities.len(), step)
+            });
+            if let Some((idx, dir)) = next {
+                switch_to_city(hwnd, idx, Some(dir));
+            }
             0
         }
         WM_CANCELMODE | WM_CAPTURECHANGED => {
@@ -1143,13 +1883,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_RBUTTONUP => {
-            show_menu();
+            let clicked_city = match with_app(|a| hit_top_bar(a, mouse_point(lparam))) {
+                Some(BarHit::City(i)) => Some(i),
+                _ => None,
+            };
+            show_menu(clicked_city);
             0
         }
         WM_APP_TRAY => {
             let m = lparam as UINT;
             if m == WM_RBUTTONUP || m == WM_LBUTTONUP {
-                show_menu();
+                show_menu(None);
             }
             0
         }
@@ -1159,6 +1903,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         }
         WM_TIMER => {
             match wparam {
+                IDT_ANIM => tick_animation(hwnd),
                 IDT_DRAG if with_app(|a| a.dragging.is_some()) => {
                     if !primary_button_down() {
                         finish_drag(hwnd, true);
@@ -1187,11 +1932,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     redraw();
                 }
                 IDT_Z => {
-                    receive_weather(hwnd); // 如果工作线程的唤醒消息投递失败，在这里补收。
+                    receive_weather(hwnd);
+                    let expired = with_app(|a| {
+                        if a.notice.as_ref().is_some_and(|(_, t)| t.elapsed() >= NOTICE_TTL) {
+                            a.notice = None;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if expired {
+                        redraw();
+                    }
                     self_check(hwnd, true);
                 }
                 IDT_ZFAST => apply_show_desktop_layer(hwnd, false),
-                IDT_FETCH => spawn_fetch(),
+                IDT_FETCH => spawn_refresh_all(false),
                 _ => {}
             }
             0
@@ -1217,6 +1973,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_DESTROY => {
+            KillTimer(hwnd, IDT_ANIM);
             KillTimer(hwnd, IDT_DRAG);
             KillTimer(hwnd, IDT_SMOKE);
             KillTimer(hwnd, IDT_FETCH);
@@ -1253,7 +2010,6 @@ fn main() {
         };
         dbg("GDI+ 加载成功");
 
-        // 调试：导出所有托盘图标为 BMP（--dump-icons <目录>）
         let args: Vec<String> = std::env::args().collect();
         if args.len() >= 3 && args[1] == "--dump-icons" {
             let dump_size = args.get(3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(128);
@@ -1275,7 +2031,6 @@ fn main() {
             return;
         }
 
-        // 调试：导出当前 Z 序（--dump-z <文件>）
         if args.len() >= 3 && args[1] == "--dump-z" {
             let mut d = ZDump { lines: Vec::new() };
             EnumWindows(Some(dump_z_proc), &mut d as *mut ZDump as LPARAM);
@@ -1283,7 +2038,6 @@ fn main() {
             return;
         }
 
-        // 调试：开关开机自启（--autostart 1|0），结果写入日志
         if args.len() >= 2 && args[1] == "--autostart" {
             let on = args.get(2).map(|v| v == "1").unwrap_or(false);
             let ok = autostart::set_enabled(on);
@@ -1316,23 +2070,31 @@ fn main() {
             std::process::exit(2);
         }
 
+        let entries = vec![CityEntry::default(); cfg.cities.len()];
         let (tx, rx) = mpsc::channel();
         APP.set(Some(App {
             gp: gp.clone(),
             hwnd: NULL,
             canvas: canvas.map(Rc::new),
             frost: Rc::new(Frost::default()),
-            weather: None,
-            status: "正在获取天气…".to_string(),
+            backdrop: None,
             cfg,
+            entries,
+            top_bar: TopBarLayout::default(),
+            scroll_x: 0.0,
+            hover: None,
+            tracking_mouse: false,
+            wheel_accum: 0,
+            transition: None,
+            notice: None,
+            global_status: "正在获取天气…".to_string(),
             x,
             y,
             dpi,
             dragging: None,
-            updated: String::new(),
             smoke,
-            stale: false,
-            requests: Requests::default(),
+            fetch_gen: 1,
+            batch_active: false,
             tx,
             rx,
         }));
@@ -1390,17 +2152,16 @@ fn main() {
         ShowWindow(hwnd, SW_SHOW);
         apply_show_desktop_layer(hwnd, true);
         resample_bg();
+        relayout_top_bar(true);
         redraw();
         if smoke {
-            // 使用真实窗口、托盘和定时器，跳过 IP 定位及自启动路径同步。
             SetTimer(hwnd, IDT_SMOKE, 10_000, std::ptr::null_mut());
         } else {
-            spawn_fetch();
+            spawn_refresh_all(true);
         }
 
-        // 调试：启动后把自己最小化，验证自检能还原（--selftest-minimize）
         if args.iter().any(|v| v == "--selftest-minimize") {
-            ShowWindow(hwnd, 6); // SW_MINIMIZE
+            ShowWindow(hwnd, 6);
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -1409,5 +2170,36 @@ fn main() {
             DispatchMessageW(&msg);
         }
         drop(APP.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn city_step_wraps_in_both_directions() {
+        assert_eq!(step_city_index(0, 1, 1), None);
+        assert_eq!(step_city_index(0, 3, 1), Some((1, 1.0)));
+        assert_eq!(step_city_index(2, 3, 1), Some((0, 1.0)));
+        assert_eq!(step_city_index(0, 3, -1), Some((2, -1.0)));
+    }
+
+    #[test]
+    fn wheel_delta_accumulates_to_full_detent() {
+        let mut acc = 0;
+        assert_eq!(consume_wheel_delta(&mut acc, -60), 0);
+        assert_eq!(consume_wheel_delta(&mut acc, -60), 1);
+        assert_eq!(acc, 0);
+        assert_eq!(consume_wheel_delta(&mut acc, 120), -1);
+    }
+
+    #[test]
+    fn easing_is_monotonic_and_bounded() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.5);
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
     }
 }
