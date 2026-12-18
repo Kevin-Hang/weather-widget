@@ -213,28 +213,45 @@ pub fn localize_name(name: &str, lat: f64, lon: f64) -> Option<String> {
     }
 }
 
-pub fn fetch(lat: f64, lon: f64, fahrenheit: bool) -> Result<Weather, String> {
-    let unit = if fahrenheit {
-        "&temperature_unit=fahrenheit&wind_speed_unit=mph"
-    } else {
-        ""
-    };
+// 网络和缓存始终使用摄氏度与 km/h。只转换用于显示的副本。
+impl Weather {
+    pub fn for_display(&self, fahrenheit: bool) -> Self {
+        let mut wx = self.clone();
+        if fahrenheit && !wx.fahrenheit {
+            let to_f = |c: f64| c * 1.8 + 32.0;
+            wx.current.temp = to_f(wx.current.temp);
+            wx.current.feels = to_f(wx.current.feels);
+            wx.current.wind /= 1.609344;
+            for hour in &mut wx.hours {
+                hour.temp = hour.temp.map(to_f);
+            }
+            for day in &mut wx.days {
+                day.tmin = day.tmin.map(to_f);
+                day.tmax = day.tmax.map(to_f);
+            }
+            wx.fahrenheit = true;
+        }
+        wx
+    }
+}
+
+pub fn fetch(lat: f64, lon: f64) -> Result<Weather, String> {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}\
 &current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day\
 &hourly=temperature_2m,weather_code,is_day\
 &daily=weather_code,temperature_2m_max,temperature_2m_min\
-&timezone=auto&forecast_days=7{unit}"
+&timezone=auto&forecast_days=7"
     );
     let body = http_get(&url)?;
     let j = json::parse(&body).ok_or("天气数据解析失败")?;
 
-    let mut wx = parse_weather(&j, fahrenheit)?;
+    let mut wx = parse_weather(&j)?;
     wx.aqi = fetch_aqi(lat, lon).ok();
     Ok(wx)
 }
 
-fn parse_weather(j: &Json, fahrenheit: bool) -> Result<Weather, String> {
+fn parse_weather(j: &Json) -> Result<Weather, String> {
     let cur = j.get("current").ok_or("缺少实时数据")?;
     let current = Current {
         temp: cur.get("temperature_2m").and_then(|v| v.f64()).ok_or("实时数据缺失")?,
@@ -292,7 +309,7 @@ fn parse_weather(j: &Json, fahrenheit: bool) -> Result<Weather, String> {
         });
     }
 
-    Ok(Weather { current, hours, days, aqi: None, fahrenheit })
+    Ok(Weather { current, hours, days, aqi: None, fahrenheit: false })
 }
 
 fn fetch_aqi(lat: f64, lon: f64) -> Result<f64, String> {
@@ -324,12 +341,21 @@ mod tests {
                 "temperature_2m":[10,null,30],"weather_code":[null,2,3],"is_day":[0,0,0]},
             "daily":{"time":["2026-12-15","2026-12-16"],"temperature_2m_max":[null,21]}
         }"#).unwrap();
-        let wx = parse_weather(&j, false).unwrap();
+        let wx = parse_weather(&j).unwrap();
         assert_eq!(wx.hours[0].temp, None);
         assert_eq!(wx.hours[0].code, Some(2));
         assert_eq!(wx.hours[1].label, "03时");
         assert_eq!(wx.hours[1].temp, Some(30.0));
         assert_eq!(wx.days[0].tmax, None);
         assert_eq!(wx.days[1].tmax, Some(21.0));
+        let us = wx.for_display(true);
+        assert!(us.fahrenheit);
+        assert_eq!(us.current.temp, 50.0);
+        assert_eq!(us.current.feels, 48.2);
+        assert!((us.current.wind - 3.107).abs() < 0.001);
+        assert_eq!(us.hours[0].temp, None);
+        assert_eq!(us.hours[1].temp, Some(86.0));
+        assert!((us.days[1].tmax.unwrap() - 69.8).abs() < 1e-9);
+        assert_eq!(wx.for_display(false).current.temp, 10.0);
     }
 }

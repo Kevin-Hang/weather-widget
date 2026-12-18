@@ -47,15 +47,25 @@ const IDM_EXIT: usize = 1005;
 const IDM_ORIGINAL_SIZE: usize = 1006;
 const IDM_REMOVE_CURRENT: usize = 1007;
 const IDM_CITY_BASE: usize = 1100;
-const IDM_REMOVE_BASE: usize = 1200;
+const IDM_REMOVE_CLICKED: usize = 1008;
 
 const DLG_EDIT_ID: usize = 2001;
 const ANIM_DURATION_MS: f32 = 220.0;
 const CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 const NOTICE_TTL: Duration = Duration::from_secs(4);
+const LIMIT_NOTICE: &str = "已达 8 个地点，请先移除一个";
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum FetchState {
+    #[default]
+    Idle,
+    Queued,
+    Running(u64),
+}
 
 #[derive(Default, Clone)]
 struct CityEntry {
+    fetch: FetchState,
     weather: Option<Weather>,
     updated: String,
     stale: bool,
@@ -71,8 +81,8 @@ struct Transition {
     to_pill: Option<(f32, f32)>,
     from_scroll: f32,
     to_scroll: f32,
-    from_body: Vec<u8>,
-    to_body: Vec<u8>,
+    from_body: Rc<Vec<u8>>,
+    to_body: Rc<Vec<u8>>,
 }
 
 impl Transition {
@@ -112,33 +122,20 @@ fn step_city_index(active: usize, count: usize, delta: i32) -> Option<(usize, f3
 
 fn consume_wheel_delta(accum: &mut i32, delta: i32) -> i32 {
     *accum += delta;
-    if *accum <= -120 {
-        *accum = 0;
-        1 // 向下滚 → 下一个城市
-    } else if *accum >= 120 {
-        *accum = 0;
-        -1 // 向上滚 → 上一个城市
-    } else {
-        0
-    }
+    let steps = -*accum / 120;
+    *accum %= 120;
+    steps
 }
 
 enum FetchMsg {
-    Initial {
-        gen: u64,
-        result: Result<(Location, Weather), String>,
-    },
     CityWeather {
-        gen: u64,
-        loc: Location,
+        id: u64,
         result: Result<Weather, String>,
     },
-    AddedCity {
-        gen: u64,
-        result: Result<(Location, Weather), String>,
-    },
-    BatchDone {
-        gen: u64,
+    Resolved {
+        // None 表示首次启动时的 IP 定位。
+        query: Option<String>,
+        result: Result<Location, String>,
     },
 }
 
@@ -163,8 +160,8 @@ struct App {
     dpi: u32,
     dragging: Option<Drag>,
     smoke: bool,
-    fetch_gen: u64,
-    batch_active: bool,
+    last_request: u64,
+    resolving: Vec<Option<String>>,
     tx: mpsc::Sender<FetchMsg>,
     rx: mpsc::Receiver<FetchMsg>,
 }
@@ -210,36 +207,10 @@ impl App {
         self.global_status.clone()
     }
 
-    fn entry_view(&self, index: usize) -> (Option<Weather>, String, String) {
-        let label = if index == self.cfg.active_city {
-            self.active_label()
-        } else if let Some(e) = self.entries.get(index) {
-            if e.stale && e.weather.is_some() {
-                if e.updated.is_empty() {
-                    "刷新失败".to_string()
-                } else {
-                    format!("刷新失败 · {}", e.updated)
-                }
-            } else {
-                e.updated.clone()
-            }
-        } else {
-            String::new()
-        };
-        let weather = self.entries.get(index).and_then(|e| e.weather.clone());
-        let status = self
-            .entries
-            .get(index)
-            .filter(|e| !e.status.is_empty())
-            .map(|e| e.status.clone())
-            .unwrap_or_else(|| {
-                self.cfg
-                    .cities
-                    .get(index)
-                    .map(|loc| format!("正在获取 {} 天气…", loc.city))
-                    .unwrap_or_else(|| self.global_status.clone())
-            });
-        (weather, status, label)
+    fn active_view(&self) -> (Option<Weather>, String, String) {
+        let weather = self.active_entry().and_then(|e| e.weather.as_ref())
+            .map(|wx| wx.for_display(self.cfg.fahrenheit));
+        (weather, self.active_status(), self.active_label())
     }
 
     fn set_notice(&mut self, msg: impl Into<String>) {
@@ -440,9 +411,7 @@ fn redraw() {
     }
     let (gp, canvas, backdrop, layout, active, scroll_x, hover, weather, status, scale, label) =
         with_app(|a| {
-            let weather = a.active_entry().and_then(|e| e.weather.clone());
-            let status = a.active_status();
-            let label = a.active_label();
+            let (weather, status, label) = a.active_view();
             (
                 a.gp.clone(),
                 a.canvas.clone(),
@@ -564,12 +533,11 @@ fn capture_current_body() -> Option<(Vec<u8>, Option<(f32, f32)>, f32)> {
         return Some((c.snapshot_argb(), pill, scroll));
     }
 
-    let (active, pill, scroll, wx, status, label) = with_app(|a| {
+    let (pill, scroll, wx, status, label) = with_app(|a| {
         let idx = a.cfg.active_city;
-        let (wx, status, label) = a.entry_view(idx);
-        (idx, a.top_bar.active_pill_span(idx), a.scroll_x, wx, status, label)
+        let (wx, status, label) = a.active_view();
+        (a.top_bar.active_pill_span(idx), a.scroll_x, wx, status, label)
     });
-    let _ = active;
     let body = snapshot_body(wx.as_ref(), &status, &label)?;
     Some((body, pill, scroll))
 }
@@ -583,7 +551,7 @@ unsafe fn start_transition_from(
 ) {
     let (to_wx, to_status, to_label, to_pill, to_scroll) = with_app(|a| {
         let idx = a.cfg.active_city;
-        let (wx, status, label) = a.entry_view(idx);
+        let (wx, status, label) = a.active_view();
         (
             wx,
             status,
@@ -605,8 +573,8 @@ unsafe fn start_transition_from(
             to_pill,
             from_scroll,
             to_scroll,
-            from_body,
-            to_body,
+            from_body: Rc::new(from_body),
+            to_body: Rc::new(to_body),
         });
     });
     SetTimer(hwnd, IDT_ANIM, 16, std::ptr::null_mut());
@@ -640,13 +608,12 @@ unsafe fn cancel_animation(hwnd: HWND) {
 
 /// 动画中途若目标城市的新天气刚返回，及时刷新 to_body 让过渡末尾即呈现最新数据。
 fn refresh_transition_target() {
-    let active = with_app(|a| a.transition.is_some().then_some(a.cfg.active_city));
-    let Some(idx) = active else { return };
-    let (wx, status, label) = with_app(|a| a.entry_view(idx));
+    let Some((wx, status, label)) = with_app(|a| a.transition.is_some().then(|| a.active_view()))
+        else { return };
     if let Some(to_body) = snapshot_body(wx.as_ref(), &status, &label) {
         with_app(|a| {
             if let Some(tr) = a.transition.as_mut() {
-                tr.to_body = to_body;
+                tr.to_body = Rc::new(to_body);
             }
         });
     }
@@ -696,87 +663,87 @@ unsafe fn resize(hwnd: HWND, dpi: u32, zoom: i32, fixed: Option<(Corner, POINT)>
     true
 }
 
-/// 刷新全部已保存城市（优先拉取当前城市，其余城市在后台静默预热缓存）。
-fn spawn_refresh_all(force: bool) {
+impl CityEntry {
+    fn queue(&mut self) {
+        if self.fetch == FetchState::Idle {
+            self.fetch = FetchState::Queued;
+        }
+    }
+
+    fn needs_refresh(&self) -> bool {
+        self.weather.is_none() || self.stale || self.fetched_at.is_none_or(|t| t.elapsed() >= CACHE_TTL)
+    }
+}
+
+// 同一城市只占一个队列位置。最多并行加载两个地点，有空位时优先处理当前城市。
+fn take_next(entries: &mut [CityEntry], active: usize, last_request: &mut u64) -> Option<(usize, u64)> {
+    if entries.iter().filter(|e| matches!(e.fetch, FetchState::Running(_))).count() >= 2 {
+        return None;
+    }
+    let index = if entries.get(active).is_some_and(|e| e.fetch == FetchState::Queued) {
+        active
+    } else {
+        entries.iter().position(|e| e.fetch == FetchState::Queued)?
+    };
+    *last_request = last_request.wrapping_add(1);
+    entries[index].fetch = FetchState::Running(*last_request);
+    Some((index, *last_request))
+}
+
+fn run_pending() {
+    while let Some((hwnd, tx, id, loc)) = with_app(|a| {
+        let (index, id) = take_next(&mut a.entries, a.cfg.active_city, &mut a.last_request)?;
+        Some((a.hwnd as isize, a.tx.clone(), id, a.cfg.cities[index].clone()))
+    }) {
+        std::thread::spawn(move || {
+            let result = weather::fetch(loc.lat, loc.lon).map_err(|e| format!("天气获取失败：{e}"));
+            if tx.send(FetchMsg::CityWeather { id, result }).is_ok() {
+                unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
+            }
+        });
+    }
+}
+
+fn spawn_refresh_all() {
+    let empty = with_app(|a| {
+        for entry in &mut a.entries {
+            entry.queue();
+        }
+        a.cfg.cities.is_empty()
+    });
+    if empty {
+        resolve_city(None);
+    } else {
+        run_pending();
+    }
+}
+
+// 先解析地点，再通过共用队列加载天气。解析不依赖当前显示单位。
+fn resolve_city(query: Option<String>) {
     let job = with_app(|a| {
-        if a.batch_active && !force {
+        if a.resolving.contains(&query) {
             return None;
         }
-        a.batch_active = true;
-        let gen = a.fetch_gen;
-        let active = a.cfg.active_city;
-        let mut order = Vec::with_capacity(a.cfg.cities.len());
-        if !a.cfg.cities.is_empty() {
-            let idx = active.min(a.cfg.cities.len() - 1);
-            order.push(a.cfg.cities[idx].clone());
-            for i in 0..a.cfg.cities.len() {
-                if i != idx {
-                    order.push(a.cfg.cities[i].clone());
-                }
-            }
+        if let Some(name) = &query {
+            a.set_notice(format!("正在查询 {name}…"));
         }
-        Some((a.hwnd as isize, a.tx.clone(), gen, a.cfg.fahrenheit, order))
+        a.resolving.push(query.clone());
+        Some((a.hwnd as isize, a.tx.clone()))
     });
-    let Some((hwnd, tx, gen, fahrenheit, order)) = job else { return };
-
+    let Some((hwnd, tx)) = job else { return };
+    if query.is_some() {
+        redraw();
+    }
     std::thread::spawn(move || {
-        if order.is_empty() {
-            let result = (|| {
-                let (name, lat, lon) = weather::locate_by_ip().map_err(|e| format!("定位失败：{e}"))?;
-                let city = weather::localize_name(&name, lat, lon).unwrap_or(name);
-                let wx = weather::fetch(lat, lon, fahrenheit)
-                    .map_err(|e| format!("天气获取失败：{e}"))?;
-                Ok((Location { city, lat, lon }, wx))
-            })();
-            let _ = tx.send(FetchMsg::Initial { gen, result });
-            let _ = tx.send(FetchMsg::BatchDone { gen });
-            unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
-            return;
-        }
-
-        for loc in order {
-            let result = weather::fetch(loc.lat, loc.lon, fahrenheit)
-                .map_err(|e| format!("天气获取失败：{e}"));
-            let _ = tx.send(FetchMsg::CityWeather { gen, loc, result });
+        let result = match &query {
+            Some(name) => weather::geocode(name).map_err(|e| format!("未找到：{e}")),
+            None => weather::locate_by_ip()
+                .map(|(name, lat, lon)| (weather::localize_name(&name, lat, lon).unwrap_or(name), lat, lon))
+                .map_err(|e| format!("定位失败：{e}")),
+        }.map(|(city, lat, lon)| Location { city, lat, lon });
+        if tx.send(FetchMsg::Resolved { query, result }).is_ok() {
             unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
         }
-        let _ = tx.send(FetchMsg::BatchDone { gen });
-        unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
-    });
-}
-
-/// 单独刷新指定城市（切换到一个尚未加载或已过期的城市时调用）。
-fn spawn_fetch_city(index: usize) {
-    let job = with_app(|a| {
-        let loc = a.cfg.cities.get(index)?.clone();
-        Some((a.hwnd as isize, a.tx.clone(), a.fetch_gen, a.cfg.fahrenheit, loc))
-    });
-    let Some((hwnd, tx, gen, fahrenheit, loc)) = job else { return };
-    std::thread::spawn(move || {
-        let result = weather::fetch(loc.lat, loc.lon, fahrenheit)
-            .map_err(|e| format!("天气获取失败：{e}"));
-        let _ = tx.send(FetchMsg::CityWeather { gen, loc, result });
-        unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
-    });
-}
-
-/// 异步地理编码并添加新城市。
-fn spawn_add_city(name: String) {
-    let job = with_app(|a| {
-        a.set_notice(format!("正在查询 {}…", name));
-        (a.hwnd as isize, a.tx.clone(), a.fetch_gen, a.cfg.fahrenheit)
-    });
-    redraw();
-    let (hwnd, tx, gen, fahrenheit) = job;
-    std::thread::spawn(move || {
-        let result = (|| {
-            let (city, lat, lon) = weather::geocode(&name).map_err(|e| format!("未找到：{}", e))?;
-            let wx = weather::fetch(lat, lon, fahrenheit)
-                .map_err(|e| format!("天气获取失败：{e}"))?;
-            Ok((Location { city, lat, lon }, wx))
-        })();
-        let _ = tx.send(FetchMsg::AddedCity { gen, result });
-        unsafe { PostMessageW(hwnd as HWND, WM_APP_DATA, 0, 0); }
     });
 }
 
@@ -791,28 +758,29 @@ unsafe fn switch_to_city(hwnd: HWND, target: usize, forced_dir: Option<f32>) {
     });
     let Some(dir) = info else { return };
 
-    let Some((from_body, from_pill, from_scroll)) = capture_current_body() else {
-        return;
-    };
+    let snap = capture_current_body();
 
-    let (cfg, icon, need_fetch) = with_app(|a| {
+    let (cfg, icon) = with_app(|a| {
         a.cfg.active_city = target;
         a.sync_entries();
-        let entry = &a.entries[target];
+        let entry = &mut a.entries[target];
         let icon = entry.weather.as_ref().map(|wx| code_to_icon(wx.current.code, wx.current.is_day));
-        let need_fetch = entry.weather.is_none()
-            || entry.stale
-            || entry.fetched_at.is_none_or(|t| t.elapsed() >= CACHE_TTL);
-        (a.cfg.clone(), icon, need_fetch)
+        if entry.needs_refresh() {
+            entry.queue();
+        }
+        (a.cfg.clone(), icon)
     });
     config::save(&cfg);
     if let Some(ic) = icon {
         tray_update_icon(ic);
     }
-    start_transition_from(hwnd, from_body, from_pill, from_scroll, dir);
-    if need_fetch {
-        spawn_fetch_city(target);
+    if let Some((from_body, from_pill, from_scroll)) = snap {
+        start_transition_from(hwnd, from_body, from_pill, from_scroll, dir);
+    } else {
+        cancel_animation(hwnd);
+        redraw();
     }
+    run_pending();
 }
 
 unsafe fn remove_city_at(hwnd: HWND, index: usize) {
@@ -832,6 +800,10 @@ unsafe fn remove_city_at(hwnd: HWND, index: usize) {
         }
         a.sync_entries();
         a.hover = None;
+        let entry = &mut a.entries[a.cfg.active_city];
+        if was_active && entry.needs_refresh() {
+            entry.queue();
+        }
         a.set_notice(format!("已移除 {}", removed_name));
         let icon = a
             .active_entry()
@@ -841,6 +813,7 @@ unsafe fn remove_city_at(hwnd: HWND, index: usize) {
     });
     config::save(&cfg);
     relayout_top_bar(!was_active);
+    run_pending();
     if let Some(ic) = icon {
         tray_update_icon(ic);
     }
@@ -853,158 +826,116 @@ unsafe fn remove_city_at(hwnd: HWND, index: usize) {
     redraw();
 }
 
+// 请求编号随条目一起移动。删除后重加同一地点也不会接收上次请求的结果。
+fn finish_request(entries: &mut [CityEntry], id: u64) -> Option<usize> {
+    let index = entries.iter().position(|e| e.fetch == FetchState::Running(id))?;
+    entries[index].fetch = FetchState::Idle;
+    Some(index)
+}
+
+unsafe fn activate_resolved(hwnd: HWND, loc: Location) {
+    let outcome = with_app(|a| {
+        let old_count = a.cfg.cities.len();
+        let Some(index) = a.cfg.add_city(loc) else {
+            a.set_notice(LIMIT_NOTICE);
+            return None;
+        };
+        a.notice = None;
+        a.sync_entries();
+        Some((index, old_count, a.cfg.active_city))
+    });
+    let Some((index, old_count, active)) = outcome else {
+        refresh_transition_target();
+        redraw();
+        return;
+    };
+    if index != active {
+        if index == old_count {
+            relayout_top_bar(false);
+        }
+        switch_to_city(hwnd, index, None);
+    } else {
+        if old_count == 0 {
+            relayout_top_bar(true);
+        }
+        let cfg = with_app(|a| {
+            if a.entries[index].needs_refresh() {
+                a.entries[index].queue();
+            }
+            a.cfg.clone()
+        });
+        config::save(&cfg);
+        refresh_transition_target();
+        redraw();
+    }
+}
+
 unsafe fn receive_weather(hwnd: HWND) {
     let mut need_redraw = false;
-    let mut next_timer: Option<u32> = None;
-
+    let mut next_timer = None;
     while let Some(msg) = with_app(|a| a.rx.try_recv().ok()) {
         match msg {
-            FetchMsg::BatchDone { gen } => {
-                with_app(|a| {
-                    if gen == a.fetch_gen {
-                        a.batch_active = false;
-                    }
+            FetchMsg::Resolved { query, result } => {
+                let ignore = with_app(|a| {
+                    a.resolving.retain(|q| q != &query);
+                    query.is_none() && !a.cfg.cities.is_empty()
                 });
-            }
-            FetchMsg::Initial { gen, result } => {
-                if with_app(|a| gen != a.fetch_gen) {
+                if ignore {
                     continue;
                 }
                 match result {
-                    Ok((loc, wx)) => {
-                        let icon = code_to_icon(wx.current.code, wx.current.is_day);
-                        let updated = now_label();
-                        let cfg = with_app(|a| {
-                            a.cfg.upsert_city(loc);
-                            a.sync_entries();
-                            let idx = a.cfg.active_city;
-                            a.entries[idx] = CityEntry {
-                                weather: Some(wx),
-                                updated,
-                                stale: false,
-                                status: String::new(),
-                                fetched_at: Some(Instant::now()),
-                            };
-                            a.global_status.clear();
-                            a.cfg.clone()
-                        });
-                        config::save(&cfg);
-                        relayout_top_bar(true);
-                        tray_update_icon(icon);
-                        next_timer = Some(20 * 60_000);
-                        need_redraw = true;
-                    }
+                    Ok(loc) => activate_resolved(hwnd, loc),
                     Err(e) => {
-                        dbg(&e);
-                        with_app(|a| a.global_status = e);
-                        next_timer = Some(120_000);
+                        if query.is_none() {
+                            with_app(|a| a.global_status = e);
+                            next_timer = Some(120_000);
+                        } else {
+                            with_app(|a| a.set_notice(e));
+                        }
                         need_redraw = true;
                     }
                 }
             }
-            FetchMsg::CityWeather { gen, loc, result } => {
-                if with_app(|a| gen != a.fetch_gen) {
-                    continue;
-                }
+            FetchMsg::CityWeather { id, result } => {
                 let updated = now_label();
                 let outcome = with_app(|a| {
-                    let idx = a
-                        .cfg
-                        .cities
-                        .iter()
-                        .position(|c| c.same_place(&loc) || c.city == loc.city)?;
-                    a.sync_entries();
-                    let is_active = idx == a.cfg.active_city;
-                    match result {
+                    let idx = finish_request(&mut a.entries, id)?;
+                    let entry = &mut a.entries[idx];
+                    let (icon, delay) = match result {
                         Ok(wx) => {
                             let icon = code_to_icon(wx.current.code, wx.current.is_day);
-                            a.entries[idx] = CityEntry {
-                                weather: Some(wx),
-                                updated,
-                                stale: false,
-                                status: String::new(),
-                                fetched_at: Some(Instant::now()),
-                            };
-                            Some((is_active, Some(icon), 20 * 60_000u32))
+                            entry.weather = Some(wx);
+                            entry.updated = updated;
+                            entry.stale = false;
+                            entry.status.clear();
+                            entry.fetched_at = Some(Instant::now());
+                            (Some(icon), 20 * 60_000u32)
                         }
                         Err(e) => {
                             dbg(&e);
-                            a.entries[idx].stale = true;
-                            a.entries[idx].status = e;
-                            Some((is_active, None, 120_000u32))
+                            entry.stale = true;
+                            entry.status = e;
+                            (None, 120_000u32)
                         }
-                    }
+                    };
+                    (idx == a.cfg.active_city).then_some((icon, delay))
                 });
-                if let Some((is_active, icon, delay)) = outcome {
-                    if is_active {
-                        if let Some(ic) = icon {
-                            tray_update_icon(ic);
-                        }
-                        next_timer = Some(delay);
-                        refresh_transition_target();
-                        need_redraw = true;
+                if let Some((icon, delay)) = outcome {
+                    if let Some(ic) = icon {
+                        tray_update_icon(ic);
                     }
-                }
-            }
-            FetchMsg::AddedCity { gen, result } => {
-                if with_app(|a| gen != a.fetch_gen) {
-                    continue;
-                }
-                match result {
-                    Ok((loc, wx)) => {
-                        let had_cities = with_app(|a| !a.cfg.cities.is_empty());
-                        let old_idx = with_app(|a| a.cfg.active_city);
-                        let snap = if had_cities { capture_current_body() } else { None };
-
-                        let icon = code_to_icon(wx.current.code, wx.current.is_day);
-                        let updated = now_label();
-                        let (cfg, new_idx) = with_app(|a| {
-                            let (idx, added) = a.cfg.upsert_city(loc);
-                            if added {
-                                if idx == a.entries.len() {
-                                    a.entries.push(CityEntry::default());
-                                }
-                            }
-                            a.sync_entries();
-                            a.entries[idx] = CityEntry {
-                                weather: Some(wx),
-                                updated,
-                                stale: false,
-                                status: String::new(),
-                                fetched_at: Some(Instant::now()),
-                            };
-                            a.notice = None;
-                            (a.cfg.clone(), idx)
-                        });
-                        config::save(&cfg);
-                        let will_animate = snap.is_some() && new_idx != old_idx;
-                        relayout_top_bar(!will_animate);
-                        tray_update_icon(icon);
-                        next_timer = Some(20 * 60_000);
-                        if will_animate {
-                            if let Some((from_body, from_pill, from_scroll)) = snap {
-                                let dir = if new_idx > old_idx { 1.0 } else { -1.0 };
-                                start_transition_from(hwnd, from_body, from_pill, from_scroll, dir);
-                                need_redraw = false;
-                                continue;
-                            }
-                        }
-                        need_redraw = true;
-                    }
-                    Err(e) => {
-                        dbg(&e);
-                        with_app(|a| a.set_notice(e));
-                        need_redraw = true;
-                    }
+                    next_timer = Some(delay);
+                    need_redraw = true;
                 }
             }
         }
     }
-
+    run_pending();
     if let Some(delay) = next_timer {
         SetTimer(hwnd, IDT_FETCH, delay, std::ptr::null_mut());
     }
     if need_redraw {
+        refresh_transition_target();
         redraw();
     }
 }
@@ -1313,16 +1244,12 @@ unsafe fn snap_to_edges(hwnd: HWND) {
 
 unsafe fn handle_cmd(id: usize) {
     let hwnd = with_app(|a| a.hwnd);
-    if (IDM_CITY_BASE..IDM_CITY_BASE + config::MAX_CITIES).contains(&id) {
+    if id >= IDM_CITY_BASE {
         switch_to_city(hwnd, id - IDM_CITY_BASE, None);
         return;
     }
-    if (IDM_REMOVE_BASE..IDM_REMOVE_BASE + config::MAX_CITIES).contains(&id) {
-        remove_city_at(hwnd, id - IDM_REMOVE_BASE);
-        return;
-    }
     match id {
-        IDM_REFRESH => spawn_refresh_all(true),
+        IDM_REFRESH => spawn_refresh_all(),
         IDM_ORIGINAL_SIZE => {
             let dpi = with_app(|a| a.dpi);
             if resize(hwnd, dpi, 100, None) {
@@ -1339,16 +1266,11 @@ unsafe fn handle_cmd(id: usize) {
         IDM_UNIT => {
             let cfg = with_app(|a| {
                 a.cfg.fahrenheit = !a.cfg.fahrenheit;
-                a.fetch_gen = a.fetch_gen.wrapping_add(1);
-                a.batch_active = false;
-                for e in &mut a.entries {
-                    e.stale = true;
-                    e.fetched_at = None;
-                }
                 a.cfg.clone()
             });
             config::save(&cfg);
-            spawn_refresh_all(true);
+            cancel_animation(hwnd);
+            redraw();
         }
         IDM_AUTOSTART => {
             let on = !autostart::is_enabled();
@@ -1382,7 +1304,7 @@ unsafe fn show_menu(clicked_city: Option<usize>) {
         if cities.len() > 1 {
             if let Some(name) = cities.get(idx) {
                 let rm = w(&format!("移除「{}」", name));
-                AppendMenuW(menu, MF_STRING, IDM_REMOVE_BASE + idx, rm.as_ptr());
+                AppendMenuW(menu, MF_STRING, IDM_REMOVE_CLICKED, rm.as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             }
         }
@@ -1439,7 +1361,11 @@ unsafe fn show_menu(clicked_city: Option<usize>) {
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
     DestroyMenu(menu);
     let _ = sub; // DestroyMenu 会递归释放子菜单
-    if cmd != 0 {
+    if cmd as usize == IDM_REMOVE_CLICKED {
+        if let Some(index) = clicked_city {
+            remove_city_at(hwnd, index);
+        }
+    } else if cmd != 0 {
         handle_cmd(cmd as usize);
     }
 }
@@ -1520,6 +1446,12 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 }
 
 unsafe fn open_city_dialog() {
+    if with_app(|a| a.cfg.cities.len() >= config::MAX_CITIES) {
+        with_app(|a| a.set_notice(LIMIT_NOTICE));
+        refresh_transition_target();
+        redraw();
+        return;
+    }
     if with_app(|a| a.hover.take().is_some()) {
         redraw();
     }
@@ -1654,7 +1586,7 @@ unsafe fn open_city_dialog() {
     if let Some(name) = DLG_RESULT.take() {
         let name = name.trim().to_string();
         if !name.is_empty() {
-            spawn_add_city(name);
+            resolve_city(Some(name));
         }
     }
 }
@@ -1723,7 +1655,7 @@ unsafe fn begin_drag(hwnd: HWND, offset: POINT, double_click: bool) {
             SetTimer(hwnd, IDT_DRAG, 16, std::ptr::null_mut());
         }
     } else {
-        spawn_refresh_all(true);
+        spawn_refresh_all();
     }
 }
 
@@ -1947,7 +1879,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     self_check(hwnd, true);
                 }
                 IDT_ZFAST => apply_show_desktop_layer(hwnd, false),
-                IDT_FETCH => spawn_refresh_all(false),
+                IDT_FETCH => spawn_refresh_all(),
                 _ => {}
             }
             0
@@ -2093,8 +2025,8 @@ fn main() {
             dpi,
             dragging: None,
             smoke,
-            fetch_gen: 1,
-            batch_active: false,
+            last_request: 0,
+            resolving: Vec::new(),
             tx,
             rx,
         }));
@@ -2157,7 +2089,7 @@ fn main() {
         if smoke {
             SetTimer(hwnd, IDT_SMOKE, 10_000, std::ptr::null_mut());
         } else {
-            spawn_refresh_all(true);
+            spawn_refresh_all();
         }
 
         if args.iter().any(|v| v == "--selftest-minimize") {
@@ -2192,6 +2124,31 @@ mod tests {
         assert_eq!(consume_wheel_delta(&mut acc, -60), 1);
         assert_eq!(acc, 0);
         assert_eq!(consume_wheel_delta(&mut acc, 120), -1);
+        assert_eq!(consume_wheel_delta(&mut acc, 270), -2);
+        assert_eq!(acc, 30);
+        assert_eq!(consume_wheel_delta(&mut acc, -390), 3);
+        assert_eq!(acc, 0);
+    }
+
+    #[test]
+    fn queued_city_is_prioritized_and_running_fetches_are_shared() {
+        let mut entries = vec![CityEntry::default(); 3];
+        let mut last = 0;
+        for entry in &mut entries {
+            entry.queue();
+        }
+        assert_eq!(take_next(&mut entries, 2, &mut last), Some((2, 1)));
+        entries[2].queue();
+        assert_eq!(take_next(&mut entries, 1, &mut last), Some((1, 2)));
+        assert_eq!(take_next(&mut entries, 0, &mut last), None);
+        entries.remove(1);
+        assert_eq!(take_next(&mut entries, 0, &mut last), Some((0, 3)));
+        assert_eq!(finish_request(&mut entries, 2), None);
+        assert_eq!(finish_request(&mut entries, 1), Some(1));
+        entries[1].queue();
+        assert_eq!(take_next(&mut entries, 1, &mut last), Some((1, 4)));
+        assert_eq!(finish_request(&mut entries, 1), None);
+        assert_eq!(finish_request(&mut entries, 4), Some(1));
     }
 
     #[test]

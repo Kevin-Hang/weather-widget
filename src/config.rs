@@ -1,6 +1,7 @@
 // 配置持久化：%APPDATA%\WeatherWidget\config.ini（纯文本 key=value）
 use crate::ffi::*;
 use crate::sizing::{DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
+use std::collections::BTreeMap;
 use std::fs;
 
 pub const MAX_CITIES: usize = 8;
@@ -14,7 +15,9 @@ pub struct Location {
 
 impl Location {
     pub fn same_place(&self, other: &Location) -> bool {
-        (self.lat - other.lat).abs() < 0.05 && (self.lon - other.lon).abs() < 0.05
+        // 允许地理编码坐标的小幅舍入，同名异地和相邻行政区分别保存。
+        let tolerance = if self.city == other.city { 0.01 } else { 0.001 };
+        (self.lat - other.lat).abs() <= tolerance && (self.lon - other.lon).abs() <= tolerance
     }
 }
 
@@ -35,20 +38,16 @@ impl Config {
         self.cities.get(self.active_city).or_else(|| self.cities.first())
     }
 
-    /// 添加或激活城市，返回最终索引以及是否为新增项。
-    pub fn upsert_city(&mut self, loc: Location) -> (usize, bool) {
-        if let Some(i) = self.cities.iter().position(|c| c.same_place(&loc) || c.city == loc.city) {
-            self.active_city = i;
-            return (i, false);
+    /// 返回已有或新建的索引。调用方在截取动画起始帧后再切换选中项。
+    pub fn add_city(&mut self, loc: Location) -> Option<usize> {
+        if let Some(i) = self.cities.iter().position(|c| c.same_place(&loc)) {
+            return Some(i);
         }
         if self.cities.len() >= MAX_CITIES {
-            let i = self.active_city.min(self.cities.len() - 1);
-            self.cities[i] = loc;
-            return (i, true);
+            return None;
         }
         self.cities.push(loc);
-        self.active_city = self.cities.len() - 1;
-        (self.active_city, true)
+        Some(self.cities.len() - 1)
     }
 
     /// 移除指定城市（至少保留 1 个），返回是否成功。
@@ -110,8 +109,13 @@ fn parse_location(v: &str) -> Option<Location> {
     let mut parts = v.splitn(3, ',');
     let lat: f64 = parts.next()?.trim().parse().ok()?;
     let lon: f64 = parts.next()?.trim().parse().ok()?;
-    let city = parts.next()?.trim();
-    if city.is_empty() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    valid_location(parts.next()?.trim(), lat, lon)
+}
+
+fn valid_location(city: &str, lat: f64, lon: f64) -> Option<Location> {
+    if city.is_empty() || city.chars().any(char::is_control)
+        || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon)
+    {
         return None;
     }
     Some(Location { city: city.to_string(), lat, lon })
@@ -124,27 +128,34 @@ fn sanitize_city_name(name: &str) -> String {
 fn parse(text: &str) -> Config {
     let mut c = Config::default();
     let mut legacy_city = String::new();
-    let mut legacy_lat = 0.0f64;
-    let mut legacy_lon = 0.0f64;
+    let mut legacy_lat = None;
+    let mut legacy_lon = None;
     let mut legacy_has_loc = false;
     let mut active: usize = 0;
+    let mut rows = Vec::new();
+    let mut indexed = BTreeMap::<usize, (&str, Option<f64>, Option<f64>)>::new();
+    let mut active_location: usize = 0;
 
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let mut it = line.splitn(2, '=');
         let k = it.next().unwrap_or("").trim();
         let v = it.next().unwrap_or("").trim();
         match k {
             "city" => legacy_city = v.to_string(),
-            "lat" => legacy_lat = v.parse().unwrap_or(0.0),
-            "lon" => legacy_lon = v.parse().unwrap_or(0.0),
+            "lat" => legacy_lat = v.parse().ok(),
+            "lon" => legacy_lon = v.parse().ok(),
             "has_loc" => legacy_has_loc = v == "1",
-            "location" => {
-                if c.cities.len() < MAX_CITIES {
-                    if let Some(loc) = parse_location(v) {
-                        if !c.cities.iter().any(|x| x.same_place(&loc) || x.city == loc.city) {
-                            c.cities.push(loc);
-                        }
-                    }
+            "location" => rows.push((rows.len(), parse_location(v))),
+            "active_location" => active_location = v.parse().unwrap_or(0),
+            key if key.starts_with("location") => {
+                let Some((index, field)) = key["location".len()..].split_once('_') else { continue };
+                let Ok(index) = index.parse::<usize>() else { continue };
+                let row = indexed.entry(index).or_default();
+                match field {
+                    "name" => row.0 = v,
+                    "lat" => row.1 = v.parse().ok(),
+                    "lon" => row.2 = v.parse().ok(),
+                    _ => {}
                 }
             }
             "active_city" => active = v.parse().unwrap_or(0),
@@ -158,18 +169,36 @@ fn parse(text: &str) -> Config {
         }
     }
 
-    if c.cities.is_empty() && legacy_has_loc && !legacy_city.is_empty()
-        && (-90.0..=90.0).contains(&legacy_lat) && (-180.0..=180.0).contains(&legacy_lon)
-    {
-        c.cities.push(Location { city: legacy_city, lat: legacy_lat, lon: legacy_lon });
+    if rows.iter().all(|(_, loc)| loc.is_none()) && !indexed.is_empty() {
+        active = active_location;
+        for (i, (name, lat, lon)) in indexed {
+            if let (Some(lat), Some(lon)) = (lat, lon) {
+                rows.push((i, valid_location(name, lat, lon)));
+            }
+        }
     }
-    if !c.cities.is_empty() {
-        c.active_city = active.min(c.cities.len() - 1);
+    // 上限只限制新增。旧版超过 8 项的列表在读写和切换时仍完整保留。
+    let mut selected = None;
+    for (i, loc) in rows {
+        let Some(loc) = loc else { continue };
+        let index = c.cities.iter().position(|saved| saved.same_place(&loc)).unwrap_or_else(|| {
+            c.cities.push(loc);
+            c.cities.len() - 1
+        });
+        if i == active {
+            selected = Some(index);
+        }
     }
+    if c.cities.is_empty() && legacy_has_loc {
+        if let Some(loc) = legacy_lat.zip(legacy_lon).and_then(|(lat, lon)| valid_location(&legacy_city, lat, lon)) {
+            c.cities.push(loc);
+        }
+    }
+    c.active_city = selected.unwrap_or_else(|| active.min(c.cities.len().saturating_sub(1)));
     c
 }
 
-pub fn save(c: &Config) {
+fn serialize(c: &Config) -> String {
     let mut text = String::new();
     if let Some(cur) = c.current() {
         text.push_str(&format!(
@@ -199,7 +228,11 @@ pub fn save(c: &Config) {
         if c.has_pos { 1 } else { 0 },
         c.zoom,
     ));
-    let _ = fs::write(path(), text);
+    text
+}
+
+pub fn save(c: &Config) {
+    let _ = fs::write(path(), serialize(c));
 }
 
 #[cfg(test)]
@@ -255,20 +288,44 @@ location=35.6762,139.6503,东京, 日本
     }
 
     #[test]
-    fn upsert_reuses_existing_and_caps_at_max() {
+    fn full_list_accepts_existing_without_overwriting_current() {
         let mut c = Config::default();
         for i in 0..MAX_CITIES {
-            let (idx, added) = c.upsert_city(Location {
+            let idx = c.add_city(Location {
                 city: format!("城市{i}"),
                 lat: i as f64,
                 lon: i as f64,
             });
-            assert_eq!(idx, i);
-            assert!(added);
+            assert_eq!(idx, Some(i));
         }
         assert_eq!(c.cities.len(), MAX_CITIES);
-        let (idx, added) = c.upsert_city(Location { city: "城市2".into(), lat: 2.01, lon: 2.01 });
-        assert_eq!(idx, 2);
-        assert!(!added);
+        c.active_city = 3;
+        let before = serialize(&c);
+        assert_eq!(c.add_city(Location { city: "城市2".into(), lat: 2.01, lon: 2.01 }), Some(2));
+        assert_eq!(c.add_city(Location { city: "上海".into(), lat: 31.22, lon: 121.46 }), None);
+        assert_eq!(serialize(&c), before);
+    }
+
+    #[test]
+    fn indexed_preview_preserves_order_selection_and_extra_cities() {
+        let mut raw = String::from("city=杭州\nlat=30.27\nlon=120.15\nhas_loc=1\nactive_location=4\n");
+        for i in (0..10).rev() {
+            raw.push_str(&format!("location{i}_lon=120\nlocation{i}_name=地点{i}\nlocation{i}_lat={i}\n"));
+        }
+        raw.push_str("location2_lat=NaN\n");
+        let c = parse(&raw);
+        assert_eq!(c.cities.len(), 9);
+        assert_eq!(c.active_city, 3);
+        assert_eq!(c.current().unwrap().city, "地点4");
+        let restored = parse(&serialize(&c));
+        assert_eq!(restored.cities, c.cities);
+        assert_eq!(restored.active_city, c.active_city);
+    }
+
+    #[test]
+    fn nearby_districts_and_distant_namesakes_are_distinct() {
+        let c = parse("location=31.24,121.48,黄浦区\nlocation=31.22222,121.45806,上海\nlocation=46,125,上海\n");
+        assert_eq!(c.cities.len(), 3);
+        assert_eq!(parse(&serialize(&c)).cities, c.cities);
     }
 }
