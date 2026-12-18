@@ -126,4 +126,6 @@ jobs:
         with:
           files: dist/${{ steps.package.outputs.name }}.exe
           fail_on_unmatched_files: true
+          # 有对应版本说明时，将它放在 GitHub 自动生成的变更记录前面。
+          body_path: ${{ hashFiles(format('.github/releases/{0}.md', github.ref_name)) && format('.github/releases/{0}.md', github.ref_name) || '' }}
           generate_release_notes: true

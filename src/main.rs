@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod capture;
 mod config;
 mod ffi;
 mod gdiplus;
@@ -1079,6 +1080,7 @@ unsafe fn covering_windows(self_hwnd: HWND) -> Vec<HWND> {
 }
 
 unsafe fn apply_show_desktop_layer(self_hwnd: HWND, initial: bool) {
+    if capture::active() { return; }
     let covers = covering_windows(self_hwnd);
     let covered = !covers.is_empty();
     let want_top = !covered;
@@ -1122,6 +1124,7 @@ unsafe fn apply_show_desktop_layer(self_hwnd: HWND, initial: bool) {
 }
 
 unsafe fn self_check(hwnd: HWND, verbose: bool) {
+    if capture::active() { return; }
     if IsIconic(hwnd) != 0 {
         ShowWindow(hwnd, SW_SHOWNORMAL);
     } else if IsWindowVisible(hwnd) == 0 {
@@ -1244,6 +1247,10 @@ unsafe fn snap_to_edges(hwnd: HWND) {
 
 unsafe fn handle_cmd(id: usize) {
     let hwnd = with_app(|a| a.hwnd);
+    if (3100..=3114).contains(&id) {
+        capture::command(hwnd, id);
+        return;
+    }
     if id >= IDM_CITY_BASE {
         switch_to_city(hwnd, id - IDM_CITY_BASE, None);
         return;
@@ -1310,6 +1317,7 @@ unsafe fn show_menu(clicked_city: Option<usize>) {
         }
     }
 
+    capture::menu(menu);
     let t1 = w("立即刷新");
     let t2 = w("添加城市…");
     let t3 = w("使用华氏度");
@@ -1380,7 +1388,7 @@ unsafe fn tray_add(hwnd: HWND) {
     let gp = with_app(|a| a.gp.clone());
     let icon = trayicon::make_icon(&gp, Icon::PartlyDay, trayicon::small_icon_size());
     nid.hIcon = if icon.is_null() { LoadIconW(NULL, IDI_APPLICATION as LPCWSTR) } else { icon };
-    let tip = w("天气小组件（右键菜单）");
+    let tip = w("天气小组件 · 截图（右键菜单）");
     for (i, c) in tip.iter().enumerate() {
         if i < nid.szTip.len() {
             nid.szTip[i] = *c;
@@ -1696,6 +1704,10 @@ unsafe fn finish_drag(hwnd: HWND, release: bool) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        capture::WM_HOTKEY if wparam == capture::HOT_ID => {
+            capture::start(hwnd, with_app(|a| a.gp.clone()));
+            0
+        }
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
         WM_WINDOWPOSCHANGING => 0,
         WM_APP_Z => {
@@ -1835,6 +1847,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         }
         WM_TIMER => {
             match wparam {
+                capture::CAPTURE_TIMER => capture::start(hwnd, with_app(|a| a.gp.clone())),
                 IDT_ANIM => tick_animation(hwnd),
                 IDT_DRAG if with_app(|a| a.dragging.is_some()) => {
                     if !primary_button_down() {
@@ -1905,6 +1918,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             0
         }
         WM_DESTROY => {
+            capture::shutdown(hwnd);
             KillTimer(hwnd, IDT_ANIM);
             KillTimer(hwnd, IDT_DRAG);
             KillTimer(hwnd, IDT_SMOKE);
@@ -1977,6 +1991,9 @@ fn main() {
             return;
         }
 
+        if !args.iter().any(|v| v == "--smoke-test") && capture::already_running() {
+            return;
+        }
         let cfg = config::load();
         let smoke = args.iter().any(|v| v == "--smoke-test");
         if !smoke {
@@ -2079,6 +2096,9 @@ fn main() {
         SetTimer(hwnd, IDT_ZFAST, 50, std::ptr::null_mut());
         SetTimer(hwnd, IDT_FETCH, 20 * 60_000, std::ptr::null_mut());
 
+        if !smoke && !capture::init(hwnd) {
+            with_app(|a| a.set_notice("截图热键已占用，可在托盘更换"));
+        }
         tray_add(hwnd);
         install_win_event_hook();
         ShowWindow(hwnd, SW_SHOW);
@@ -2098,6 +2118,7 @@ fn main() {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, NULL, 0, 0) > 0 {
+            if capture::filter(&msg) { continue; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
