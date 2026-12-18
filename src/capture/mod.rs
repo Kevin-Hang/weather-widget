@@ -5,10 +5,55 @@ use std::{
     ffi::c_void,
     rc::Rc,
 };
+mod features;
 mod io;
+mod jobs;
 mod model;
+mod ocr;
 mod paint;
 mod pin;
+mod scroll;
+mod stitch;
+mod tiny;
+pub const TINY_TIMER: usize = 22;
+pub fn tiny_worker() {
+    let _ = tiny::worker();
+}
+pub unsafe fn tiny_idle() {
+    check_tiny();
+    if tiny::expired() {
+        drop(tiny::take());
+    }
+}
+fn check_tiny() {
+    if SETTINGS.get().tiny && !tiny::installed() {
+        set_tiny(false);
+    }
+}
+fn set_tiny(enabled: bool) {
+    let mut cfg = SETTINGS.get();
+    cfg.tiny = enabled;
+    SETTINGS.set(cfg);
+    if !enabled {
+        drop(tiny::take());
+    }
+    if !cfg.save() {
+        alert(
+            OWNER.get(),
+            "截图设置未保存，本次更改仅在当前运行期间生效。",
+        );
+    }
+    unsafe {
+        if !OWNER.get().is_null() {
+            features::keys();
+        }
+        features::update_menu();
+    }
+}
+use features::refresh_ocr_key;
+pub const LONG: usize = 810;
+pub const OCR: usize = 811;
+pub const JOB_TIMER: usize = jobs::TIMER;
 use model::*;
 
 const WM_PAINT: UINT = 15;
@@ -75,6 +120,12 @@ fn alert(hwnd: HWND, msg: &str) {
     }
 }
 fn invalidate(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    if hwnd == ACTIVE.get() {
+        modify(|e| e.dirty = None);
+    }
     unsafe {
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
@@ -84,6 +135,9 @@ struct Settings {
     key: usize,
     bound: bool,
     auto: bool,
+    ocr: bool,
+    long: bool,
+    tiny: bool,
 }
 impl Settings {
     fn path() -> std::path::PathBuf {
@@ -94,6 +148,9 @@ impl Settings {
             key: 0,
             bound: false,
             auto: true,
+            ocr: true,
+            long: true,
+            tiny: false,
         };
         for line in std::fs::read_to_string(Self::path())
             .unwrap_or_default()
@@ -102,11 +159,30 @@ impl Settings {
             if let Some(v) = line.strip_prefix("key=") {
                 cfg.key = v.parse::<usize>().unwrap_or(0).min(SHORTCUTS.len());
             }
+            if let Some(v) = line.strip_prefix("long=") {
+                cfg.long = v == "1";
+            }
+            if let Some(v) = line.strip_prefix("ocr=") {
+                cfg.ocr = v == "1";
+            }
+            if let Some(v) = line.strip_prefix("tiny=") {
+                cfg.tiny = v == "1";
+            }
             if let Some(v) = line.strip_prefix("auto=") {
                 cfg.auto = v == "1";
             }
         }
         cfg
+    }
+    fn save(self) -> bool {
+        std::fs::write(
+            Self::path(),
+            format!(
+                "key={}\nauto={}\nlong={}\nocr={}\ntiny={}\n",
+                self.key, self.auto as u8, self.long as u8, self.ocr as u8, self.tiny as u8
+            ),
+        )
+        .is_ok()
     }
     unsafe fn register(&mut self, h: HWND) {
         if self.bound {
@@ -118,14 +194,19 @@ impl Settings {
     }
 }
 thread_local! {
-    static SETTINGS:Cell<Settings>=const{Cell::new(Settings{key:0,bound:false,auto:true})};
+    static SETTINGS:Cell<Settings>=const{Cell::new(Settings{key:0,bound:false,auto:true,ocr:true,long:true,tiny:false})};
+    static OWNER:Cell<HWND>=const{Cell::new(NULL)};
+    static MODE:Cell<usize>=const{Cell::new(0)};
     static ACTIVE:Cell<HWND>=const{Cell::new(NULL)};
     static INFO:RefCell<Option<Editor>>=const{RefCell::new(None)};
     static EDIT:Cell<HWND>=const{Cell::new(NULL)};
     static BUSY:Cell<bool>=const{Cell::new(false)};
 }
+pub fn update_blocked()->bool{
+    active() || BUSY.get() || pin::any() || jobs::pending()
+}
 pub fn active() -> bool {
-    !ACTIVE.get().is_null()
+    !ACTIVE.get().is_null() || scroll::active()
 }
 unsafe fn register_class(name: &str, proc: WNDPROC, cursor: usize) {
     let name = w(name);
@@ -139,11 +220,14 @@ unsafe fn register_class(name: &str, proc: WNDPROC, cursor: usize) {
     RegisterClassExW(&wc);
 }
 pub unsafe fn init(h: HWND) -> bool {
+    OWNER.set(h);
     register_class(CLASS, Some(proc), 32515);
     register_class(pin::CLASS, Some(pin::proc), 32646);
     let mut cfg = Settings::load();
     cfg.register(h);
     SETTINGS.set(cfg);
+    check_tiny();
+    features::keys();
     cfg.bound || cfg.key == SHORTCUTS.len()
 }
 pub unsafe fn shutdown(h: HWND) {
@@ -151,12 +235,18 @@ pub unsafe fn shutdown(h: HWND) {
     if SETTINGS.get().bound {
         UnregisterHotKey(h, HOT_ID as i32);
     }
-    if active() {
+    features::release(h);
+    scroll::close();
+    if !ACTIVE.get().is_null() {
         DestroyWindow(ACTIVE.get());
     }
     pin::close_all();
+    jobs::poll(true);
+    drop(tiny::take());
+    OWNER.set(NULL);
 }
 pub unsafe fn menu(m: HMENU) {
+    check_tiny();
     let cfg = SETTINGS.get();
     let key = SHORTCUTS.get(cfg.key).map_or("已关闭", |s| s.0);
     let extra = if !cfg.bound && cfg.key < SHORTCUTS.len() {
@@ -166,6 +256,7 @@ pub unsafe fn menu(m: HMENU) {
     };
     AppendMenuW(m, 0, 3100, w(&format!("截图\t{key}{extra}")).as_ptr());
     let sub = CreatePopupMenu();
+    features::append(m, sub);
     for (i, (label, _, _)) in SHORTCUTS
         .iter()
         .chain([("关闭快捷键", 0, 0)].iter())
@@ -195,10 +286,44 @@ pub unsafe fn menu(m: HMENU) {
     }
     AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
 }
+pub unsafe fn submenu(m: HMENU) {
+    features::populate(m);
+}
+pub fn dismiss_menu() {
+    features::dismiss();
+}
+pub fn close_menu() {
+    features::forget();
+}
+pub unsafe fn poll() {
+    jobs::poll(false);
+}
 pub unsafe fn command(hwnd: HWND, id: usize) {
     let mut cfg = SETTINGS.get();
     match id {
-        3100 => {
+        3115 if !jobs::reading() && !jobs::installing() => {
+            set_tiny(false);
+            jobs::probe(true);
+            return;
+        }
+        3116 if !jobs::reading() && !jobs::installing() => {
+            jobs::install(hwnd);
+            return;
+        }
+        3120..=3129 => return features::open(hwnd, id),
+        3107 => cfg.long = !cfg.long,
+        3108 => cfg.ocr = !cfg.ocr,
+        3109 => {
+            scroll::retry();
+            jobs::probe(true);
+            cfg.register(hwnd);
+        }
+        3100 | 3105 | 3106 => {
+            MODE.set(match id {
+                3105 => LONG,
+                3106 => OCR,
+                _ => 0,
+            });
             SetTimer(hwnd, CAPTURE_TIMER, 180, NULL);
             return;
         }
@@ -220,19 +345,18 @@ pub unsafe fn command(hwnd: HWND, id: usize) {
         _ => return,
     }
     SETTINGS.set(cfg);
-    if std::fs::write(
-        Settings::path(),
-        format!("key={}\nauto={}\n", cfg.key, cfg.auto as u8),
-    )
-    .is_err()
-    {
+    features::keys();
+    if !cfg.save() {
         alert(hwnd, "无法写入截图设置，本次更改仅在当前运行期间生效。");
     }
 }
 struct Editor {
     gp: Rc<Gp>,
     src: Canvas,
-    dim: Canvas,
+    mode: usize,
+    locked: bool,
+    dirty: Option<Area>,
+    bar: Option<Area>,
     frame: Canvas,
     origin: Pt,
     viewport: Area,
@@ -246,21 +370,19 @@ struct Editor {
 impl Editor {
     fn from_image(gp: Rc<Gp>, src: Canvas, origin: Pt) -> Option<Self> {
         let (w, h) = (src.w, src.h);
-        let dim = Canvas::new(&gp, w, h)?;
         let frame = Canvas::new(&gp, w, h)?;
-        unsafe {
-            let len = (w * h) as usize;
-            let input = std::slice::from_raw_parts_mut(src.bits.cast::<u32>(), len);
-            let output = std::slice::from_raw_parts_mut(dim.bits.cast::<u32>(), len);
-            for (s, d) in input.iter_mut().zip(output) {
-                *s |= 0xff000000;
-                *d = 0xff04080c + ((*s & 0xfefefe) >> 1);
-            }
+        let input =
+            unsafe { std::slice::from_raw_parts_mut(src.bits.cast::<u32>(), (w * h) as usize) };
+        for pixel in input {
+            *pixel |= 0xff000000;
         }
         Some(Self {
             gp,
             src,
-            dim,
+            mode: 0,
+            locked: false,
+            dirty: None,
+            bar: None,
             frame,
             origin,
             viewport: Area(0, 0, w, h),
@@ -327,15 +449,34 @@ fn read<T>(f: impl FnOnce(&Editor) -> T) -> Option<T> {
 fn modify<T>(f: impl FnOnce(&mut Editor) -> T) -> Option<T> {
     INFO.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
 }
-pub unsafe fn start(parent: HWND, gp: Rc<Gp>) {
+pub unsafe fn start(parent: HWND, gp: Rc<Gp>, key: usize) {
+    let pending = MODE.replace(0);
+    let mode = if key == 0 {
+        pending
+    } else if key == HOT_ID {
+        0
+    } else {
+        key
+    };
     KillTimer(parent, CAPTURE_TIMER);
     if active() || BUSY.get() {
         return;
     }
+    if mode == LONG && scroll::disabled().is_some() {
+        alert(parent, "长截图不可用，请从截图设置重新检测。");
+        return;
+    }
+    check_tiny();
+    if mode == OCR && matches!(jobs::state(), jobs::Capability::Off(_)) {
+        alert(parent, "OCR 不可用，请从截图设置重新检测。");
+        return;
+    }
+    jobs::probe(false);
     let Some(mut e) = Editor::screen(gp) else {
         alert(parent, "无法获取屏幕图像，请检查显示器状态和可用内存。");
         return;
     };
+    e.mode = mode;
     e.previous = GetForegroundWindow();
     let Pt(x, y) = e.origin;
     let h = CreateWindowExW(
@@ -435,50 +576,36 @@ pub unsafe fn filter(msg: &MSG) -> bool {
     false
 }
 
+unsafe fn output_image(hwnd: HWND, id: usize, image: &Canvas) -> bool {
+    if id == 12 {
+        match io::dialog(hwnd) {
+            Ok(Some(path)) => jobs::save(hwnd, image, Some(path)),
+            Ok(None) => false,
+            Err(e) => {
+                alert(hwnd, e);
+                false
+            }
+        }
+    } else if !io::copy(hwnd, image) {
+        alert(hwnd, "剪贴板暂时不可用。请稍后重试，或按 S 保存。");
+        false
+    } else {
+        !SETTINGS.get().auto || jobs::save(hwnd, image, None)
+    }
+}
 unsafe fn output(hwnd: HWND, id: usize) {
     if BUSY.replace(true) {
         return;
     }
     let done = match read(|e| Some((e.result()?, e.origin, e.model.area?))).flatten() {
-        Some((image, origin, a)) => match id {
-            11 => {
-                if pin::open(image, Pt(origin.0 + a.0, origin.1 + a.1)) {
-                    true
-                } else {
-                    alert(hwnd, "无法创建贴图。");
-                    false
-                }
+        Some((image, origin, a)) if id == 11 => {
+            let ok = pin::open(image, Pt(origin.0 + a.0, origin.1 + a.1));
+            if !ok {
+                alert(hwnd, "无法创建贴图。");
             }
-            12 => match io::dialog(hwnd) {
-                Ok(Some(path)) => {
-                    if io::save(&image, &path, true) {
-                        true
-                    } else {
-                        alert(hwnd, "保存失败，请更换目录或文件名。");
-                        false
-                    }
-                }
-                Ok(None) => false,
-                Err(e) => {
-                    alert(hwnd, e);
-                    false
-                }
-            },
-            _ => {
-                if !io::copy(hwnd, &image) {
-                    alert(hwnd, "剪贴板暂时不可用。请稍后重试，或按 S 保存。");
-                    false
-                } else if SETTINGS.get().auto && !io::auto(&image) {
-                    alert(
-                        hwnd,
-                        "图片已复制，但自动保存失败。可按 S 另存为，或按 Esc 关闭。",
-                    );
-                    false
-                } else {
-                    true
-                }
-            }
-        },
+            ok
+        }
+        Some((image, _, _)) => output_image(hwnd, id, &image),
         None => {
             alert(hwnd, "无法生成选区图像。请尝试较小的选区。");
             false
@@ -508,7 +635,44 @@ unsafe fn action(hwnd: HWND, id: usize) {
         finish(hwnd, true);
         return;
     }
-    if read(|e| e.model.drag.is_some()).unwrap_or(true) {
+    if read(|e| e.locked || e.model.drag.is_some()).unwrap_or(true) {
+        return;
+    }
+    if matches!(id, LONG | OCR) {
+        let Some((area, why)) = read(|e| {
+            (
+                e.model.area,
+                if id == OCR {
+                    jobs::reason(e.model.area)
+                } else {
+                    scroll::reason(e)
+                },
+            )
+        }) else {
+            return;
+        };
+        if let Some(reason) = why {
+            if id == OCR && jobs::state() == jobs::Capability::Checking {
+                modify(|e| e.mode = OCR);
+                invalidate(hwnd);
+                return;
+            }
+            modify(|e| e.mode = 0);
+            alert(hwnd, &format!("功能暂不可用，{reason}。"));
+            invalidate(hwnd);
+            return;
+        }
+        if area.is_none() {
+            modify(|e| e.mode = id);
+            invalidate(hwnd);
+            return;
+        }
+        modify(|e| e.mode = 0);
+        if id == OCR {
+            jobs::recognize(hwnd);
+        } else {
+            scroll::begin(hwnd);
+        }
         return;
     }
     if matches!(id, 11 | 12 | 14) {
@@ -532,6 +696,12 @@ unsafe fn action(hwnd: HWND, id: usize) {
     invalidate(hwnd);
 }
 unsafe fn down(hwnd: HWND, p: Pt) {
+    if read(|e| e.locked) == Some(true) {
+        if read(|e| e.hit(p)) == Some(Some(13)) {
+            action(hwnd, 13);
+        }
+        return;
+    }
     end_text(hwnd, true);
     let Some((hit, tool, inside)) = modify(|e| {
         e.model.cursor = p;
@@ -544,6 +714,11 @@ unsafe fn down(hwnd: HWND, p: Pt) {
         return;
     };
     if let Some(id) = hit {
+        if (id == LONG && read(|e| scroll::reason(e).is_some()) == Some(true))
+            || (id == OCR && read(|e| jobs::reason(e.model.area).is_some()) == Some(true))
+        {
+            return;
+        }
         action(hwnd, id);
         return;
     }
@@ -578,13 +753,28 @@ unsafe extern "system" fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
             let mut ps: PaintStruct = std::mem::zeroed();
             let dc = BeginPaint(h, &mut ps);
             modify(|e| {
+                let r = ps.rect;
+                if r.left == 0 && r.top == 0 && r.right >= e.frame.w && r.bottom >= e.frame.h {
+                    e.dirty = None;
+                }
                 e.paint();
-                BitBlt(dc, 0, 0, e.frame.w, e.frame.h, e.frame.hdc, 0, 0, SRCCOPY);
+                BitBlt(
+                    dc,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    e.frame.hdc,
+                    r.left,
+                    r.top,
+                    SRCCOPY,
+                );
             });
             EndPaint(h, &ps);
         }
         20 => return 1,
         WM_LBUTTONDOWN => down(h, p),
+        WM_LBUTTONDBLCLK if read(|e| e.locked) == Some(true) => {}
         WM_LBUTTONDBLCLK => {
             if read(|e| {
                 e.model.tool == 0 && e.hit(p).is_none() && e.model.area.is_some_and(|a| a.inside(p))
@@ -597,25 +787,46 @@ unsafe extern "system" fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_MOUSEMOVE => {
             let repaint = modify(|e| {
+                let old = e.model.cursor;
+                let old_area = e.model.area;
                 let prior = e.hit(e.model.cursor);
                 let was = e.viewport;
                 if e.model.area.is_none() || e.model.drag.is_some() || e.model.tool == 9 {
                     e.monitor(p, h);
                 }
                 e.model.update(p);
-                was != e.viewport
+                let changed = was != e.viewport
                     || e.model.drag.is_some()
                     || e.model.tool == 9
-                    || prior != e.hit(p)
+                    || prior != e.hit(p);
+                if changed {
+                    e.motion_damage(old, old_area, was);
+                }
+                changed
             });
             if repaint == Some(true) {
-                invalidate(h);
+                if let Some(a) = read(|e| e.dirty).flatten() {
+                    let r = RECT {
+                        left: a.0,
+                        top: a.1,
+                        right: a.right(),
+                        bottom: a.bottom(),
+                    };
+                    InvalidateRect(h, &r, 0);
+                } else {
+                    invalidate(h);
+                }
             }
         }
         WM_SETCURSOR if (lp & 65535) == 1 => {
             let cursor = read(|e| {
                 let p = e.model.cursor;
                 if e.hit(p).is_some() {
+                    if (e.hit(p) == Some(OCR) && jobs::reason(e.model.area).is_some())
+                        || (e.hit(p) == Some(LONG) && scroll::reason(e).is_some())
+                    {
+                        return 32648;
+                    }
                     return IDC_HAND;
                 }
                 if let Some(a) = e.model.area {
@@ -649,6 +860,11 @@ unsafe extern "system" fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
             {
                 ReleaseCapture();
                 invalidate(h);
+                if let Some(mode @ (OCR | LONG)) =
+                    read(|e| if e.model.area.is_some() { e.mode } else { 0 })
+                {
+                    action(h, mode);
+                }
             }
         }
         WM_CANCELMODE | WM_CAPTURECHANGED => {
@@ -668,6 +884,8 @@ unsafe extern "system" fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
                 27 => action(h, 13),
                 13 => action(h, 14),
                 67 if ctrl => action(h, 14),
+                67 => action(h, LONG),
+                84 => action(h, OCR),
                 83 => action(h, 12),
                 82 => action(h, 11),
                 65 if ctrl => action(h, 32),
@@ -688,6 +906,7 @@ unsafe extern "system" fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
             DestroyWindow(h);
         }
         WM_DESTROY => {
+            jobs::cancel();
             ACTIVE.set(NULL);
             EDIT.set(NULL);
             INFO.replace(None);

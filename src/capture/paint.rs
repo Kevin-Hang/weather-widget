@@ -23,7 +23,7 @@ impl Painter<'_> {
         }
         gd::free_brush(self.0, brush);
     }
-    fn round(&self, Area(x, y, w, h): Area, r: i32, c: u32) {
+    pub(super) fn round(&self, Area(x, y, w, h): Area, r: i32, c: u32) {
         let p = self.0.path();
         let d = (r * 2).min(w).min(h) as f32;
         let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
@@ -38,7 +38,7 @@ impl Painter<'_> {
         }
         gd::free_brush(self.0, b);
     }
-    fn label(&self, a: Area, s: &str, size: f32, c: u32, bold: bool) {
+    pub(super) fn label(&self, a: Area, s: &str, size: f32, c: u32, bold: bool) {
         let font = self.0.font(
             &["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"],
             size,
@@ -246,12 +246,93 @@ impl Editor {
                 .add((y * self.src.w + x) as usize)
         }
     }
+    // Track invalid pixels between coalesced mouse events. Only the immutable
+    // source and the current display frame are full-screen allocations.
+    pub(super) fn motion_damage(&mut self, old: Pt, old_area: Option<Area>, before: Area) {
+        let sc = self.scale;
+        let k = |n: i32| (n as f32 * sc).ceil() as i32;
+        let union = |a: Area, b: Area| {
+            let l = a.0.min(b.0);
+            let t = a.1.min(b.1);
+            Area(
+                l,
+                t,
+                a.right().max(b.right()) - l,
+                a.bottom().max(b.bottom()) - t,
+            )
+        };
+        let mut r = if before != self.viewport || (old_area.is_none() && self.model.area.is_some())
+        {
+            self.model.bounds
+        } else if self.model.tool == 9 {
+            let tip = |Pt(x, y): Pt| Area(x - k(216), y - k(90), k(430), k(180));
+            union(tip(old), tip(self.model.cursor))
+        } else if self.model.drag.is_some() {
+            let a = self.model.area.unwrap_or(self.model.bounds);
+            let b = union(a, old_area.unwrap_or(a));
+            Area(b.0 - k(150), b.1 - k(50), b.2 + k(300), b.3 + k(110))
+        } else {
+            self.bar.unwrap_or(self.model.bounds)
+        };
+        if let Some(prev) = self.dirty {
+            r = union(r, prev);
+        }
+        let x = r.0.max(0);
+        let y = r.1.max(0);
+        self.dirty = Some(Area(
+            x,
+            y,
+            r.right().min(self.src.w) - x,
+            r.bottom().min(self.src.h) - y,
+        ));
+    }
+    fn restore(&self, damage: Area) {
+        unsafe {
+            GdiFlush();
+            let len = (self.src.w * self.src.h) as usize;
+            let input = std::slice::from_raw_parts(self.src.bits.cast::<u32>(), len);
+            let output = std::slice::from_raw_parts_mut(self.frame.bits.cast::<u32>(), len);
+            for row in damage.1..damage.bottom() {
+                let start = (row * self.src.w + damage.0) as usize;
+                let end = start + damage.2 as usize;
+                for (s, d) in input[start..end].iter().zip(&mut output[start..end]) {
+                    *d = 0xff04080c + ((*s & 0xfefefe) >> 1);
+                }
+            }
+        }
+    }
     pub(super) fn paint(&mut self) {
         self.buttons.clear();
         let m = &self.model;
         let a = m.area;
-        blit(&self.frame, &self.dim, m.bounds, 0, 0);
-        self.content();
+        let mut r = self.dirty.take().unwrap_or(m.bounds);
+        self.bar = None;
+        let intersects = a.is_some_and(|z| {
+            z.0 < r.right() && r.0 < z.right() && z.1 < r.bottom() && r.1 < z.bottom()
+        });
+        if intersects {
+            // If a mark crosses the damage rectangle, replay the selection
+            // to preserve the order of previous strokes and mosaic blocks.
+            let z = a.unwrap();
+            let (l, t) = (r.0.min(z.0), r.1.min(z.1));
+            r = Area(
+                l,
+                t,
+                r.right().max(z.right()) - l,
+                r.bottom().max(z.bottom()) - t,
+            );
+        }
+        self.restore(r);
+        if intersects {
+            self.content();
+        }
+        self.gp.set_clip_rect(
+            self.frame.graphics,
+            r.0 as f32,
+            r.1 as f32,
+            r.2 as f32,
+            r.3 as f32,
+        );
         let p = Painter(&self.gp, &self.frame);
         let sc = self.scale;
         let k = |i: i32| (i as f32 * sc).round() as i32;
@@ -284,7 +365,7 @@ impl Editor {
                 true,
             );
             if m.drag.is_none() && !self.hide_bar {
-                let (w, h) = (k(632), k(93));
+                let (w, h) = (k(632), k(130));
                 let y = if a.bottom() + h + k(12) < v.bottom() {
                     a.bottom() + k(10)
                 } else if a.1 - h - k(43) > v.1 {
@@ -294,6 +375,7 @@ impl Editor {
                 };
                 let bar = bound(a.right() - w, y, w, h);
                 let (x, y) = (bar.0, bar.1);
+                self.bar = Some(Area(x - 3, y - 3, w + 6, h + 6));
                 p.round(Area(x - 1, y - 1, w + 2, h + 2), k(12), 0xff637388);
                 p.round(bar, k(11), PANEL);
                 let regular =
@@ -328,6 +410,37 @@ impl Editor {
                     p.text(Area(b.0, b.1 + k(15), b.2, k(24)), s, &regular, WHITE);
                 }
                 p.fill(Area(x + k(11), y + k(51), w - k(22), 1), 0xff354356);
+                let ocr = jobs::reason(Some(a));
+                for (id, dx, title, reason) in [
+                    (LONG, 10, "滚动长截图   C", scroll::reason(self)),
+                    (OCR, 319, "提取文字   T", ocr),
+                ] {
+                    let b = Area(x + k(dx), y + k(93), k(302), k(29));
+                    self.buttons.push((b, id));
+                    let disabled = reason.is_some() || self.locked;
+                    let bg = if disabled {
+                        0xff202b3c
+                    } else if b.inside(m.cursor) {
+                        0xff215a77
+                    } else {
+                        0xff213d54
+                    };
+                    p.round(b, k(6), bg);
+                    let label = if let Some(reason) = reason {
+                        format!(
+                            "{}  ·  {reason}",
+                            title.split_whitespace().next().unwrap_or("")
+                        )
+                    } else {
+                        title.into()
+                    };
+                    p.text(
+                        b,
+                        &label,
+                        &regular,
+                        if disabled { 0xff91a0b0 } else { 0xffa8e4ff },
+                    );
+                }
                 for (i, c) in COLORS.iter().enumerate() {
                     let b = Area(x + k(9 + i as i32 * 25), y + k(59), k(24), k(26));
                     let center = Pt(b.0 + k(12), b.1 + k(13));
@@ -371,10 +484,29 @@ impl Editor {
             p.round(b, k(10), PANEL);
             p.label(
                 b,
-                "拖动框选     Ctrl+A 全屏     9 取色     Esc 取消",
+                match self.mode {
+                    LONG => "长截图   ·   框选滚动区域，在一侧留出预览空间",
+                    OCR => "提取文字   ·   框选后自动识别并复制     Esc 取消",
+                    _ => "拖动框选     Ctrl+A 全屏     9 取色     Esc 取消",
+                },
                 14. * sc,
                 WHITE,
                 false,
+            );
+        }
+        if self.locked {
+            let b = bound(v.0 + (v.2 - k(320)) / 2, v.1 + k(28), k(320), k(40));
+            p.round(b, k(10), PANEL);
+            p.label(
+                b,
+                if SETTINGS.get().tiny {
+                    "正在用 Tiny 识别…     Esc 取消"
+                } else {
+                    "正在本地识别文字…     Esc 取消"
+                },
+                14. * sc,
+                WHITE,
+                true,
             );
         }
         if m.tool == 9 {
@@ -401,5 +533,6 @@ impl Editor {
                 false,
             );
         }
+        self.gp.reset_clip(self.frame.graphics);
     }
 }

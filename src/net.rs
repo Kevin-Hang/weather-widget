@@ -63,10 +63,15 @@ fn w(s: &str) -> Vec<u16> {
 }
 
 pub fn http_get(url: &str) -> Result<String, String> {
+    let body = download(url, 4 * 1024 * 1024, None)?;
+    String::from_utf8(body).map_err(|_| "响应不是 UTF-8".to_string())
+}
+
+pub(crate) fn download(url: &str, limit: usize, progress: Option<&dyn Fn(usize)>) -> Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("需要 HTTPS")?;
     let (server, resource) = rest.split_once('/').ok_or("无效 URL")?;
     unsafe {
-        let agent = w("WeatherWidget/1.0");
+        let agent = w(concat!("WeatherWidget/", env!("CARGO_PKG_VERSION")));
         let session = WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -105,7 +110,7 @@ pub fn http_get(url: &str) -> Result<String, String> {
             return Err("WinHttpOpenRequest 失败".into());
         }
 
-        let headers = w("Accept: application/json\r\nUser-Agent: WeatherWidget/1.0\r\n");
+        let headers = w(if progress.is_none() { concat!("Accept: application/json\r\nUser-Agent: WeatherWidget/", env!("CARGO_PKG_VERSION"), "\r\n") } else { "Accept: */*\r\n" });
         let ok = WinHttpSendRequest(
             request,
             headers.as_ptr(),
@@ -122,7 +127,7 @@ pub fn http_get(url: &str) -> Result<String, String> {
             return Err("网络请求失败".into());
         }
 
-        let result = read_response(request);
+        let result = read_response(request, limit, progress);
         WinHttpCloseHandle(request);
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
@@ -130,7 +135,7 @@ pub fn http_get(url: &str) -> Result<String, String> {
     }
 }
 
-unsafe fn read_response(request: HANDLE) -> Result<String, String> {
+unsafe fn read_response(request: HANDLE, limit: usize, progress: Option<&dyn Fn(usize)>) -> Result<Vec<u8>, String> {
     const STATUS_AS_NUMBER: DWORD = 19 | 0x2000_0000;
     let mut status: DWORD = 0;
     let mut len = std::mem::size_of::<DWORD>() as DWORD;
@@ -150,10 +155,23 @@ unsafe fn read_response(request: HANDLE) -> Result<String, String> {
         if read == 0 {
             break;
         }
-        if body.len() + read as usize > 4 * 1024 * 1024 {
+        if body.len() + read as usize > limit {
             return Err("响应过大".into());
         }
         body.extend_from_slice(&buf[..read as usize]);
+        if let Some(update) = progress { update(body.len()); }
     }
-    String::from_utf8(body).map_err(|_| "响应不是 UTF-8".to_string())
+    Ok(body)
+}
+
+// Shared by the optional OCR installer and release updater.
+pub(crate) fn sha256(bytes:&[u8])->Option<String>{
+    #[link(name="crypt32")]
+    extern "system" {
+        fn CryptHashCertificate2(alg:LPCWSTR,flags:DWORD,reserved:HANDLE,
+            data:*const u8,len:DWORD,out:*mut u8,n:*mut DWORD)->BOOL;
+    }
+    let (mut hash,mut n)=([0u8;32],32u32);
+    let ok=unsafe{CryptHashCertificate2(w("SHA256").as_ptr(),0,NULL,bytes.as_ptr(),bytes.len().try_into().ok()?,hash.as_mut_ptr(),&mut n)};
+    (ok!=0 && n==32).then(||hash.iter().map(|b|format!("{b:02x}")).collect())
 }

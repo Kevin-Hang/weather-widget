@@ -11,6 +11,7 @@ mod render;
 mod sizing;
 mod theme;
 mod trayicon;
+mod update;
 mod weather;
 
 use config::Location;
@@ -32,6 +33,7 @@ const WM_APP_DATA: UINT = WM_APP + 1;
 const WM_APP_TRAY: UINT = WM_APP + 2;
 const WM_APP_Z: UINT = WM_APP + 3;
 
+const IDT_UPDATE_READY: usize = 9;
 const IDT_SMOKE: usize = 6;
 const IDT_DRAG: usize = 7;
 const IDT_ANIM: usize = 8;
@@ -221,6 +223,7 @@ impl App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static UPDATE_FROM: RefCell<Option<String>> = const { RefCell::new(None) };
     static DLG_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 static mut DLG_EDIT: HWND = NULL;
@@ -1247,7 +1250,7 @@ unsafe fn snap_to_edges(hwnd: HWND) {
 
 unsafe fn handle_cmd(id: usize) {
     let hwnd = with_app(|a| a.hwnd);
-    if (3100..=3114).contains(&id) {
+    if (3100..=3129).contains(&id) {
         capture::command(hwnd, id);
         return;
     }
@@ -1256,6 +1259,7 @@ unsafe fn handle_cmd(id: usize) {
         return;
     }
     match id {
+        update::CHECK | update::AUTO => update::command(id),
         IDM_REFRESH => spawn_refresh_all(),
         IDM_ORIGINAL_SIZE => {
             let dpi = with_app(|a| a.dpi);
@@ -1361,12 +1365,15 @@ unsafe fn show_menu(clicked_city: Option<usize>) {
         t4.as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    update::append(menu);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, t5.as_ptr());
 
     let mut pt = POINT::default();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    update::dismiss();
+    capture::dismiss_menu();
     DestroyMenu(menu);
     let _ = sub; // DestroyMenu 会递归释放子菜单
     if cmd as usize == IDM_REMOVE_CLICKED {
@@ -1376,6 +1383,7 @@ unsafe fn show_menu(clicked_city: Option<usize>) {
     } else if cmd != 0 {
         handle_cmd(cmd as usize);
     }
+    capture::close_menu();
 }
 
 unsafe fn tray_add(hwnd: HWND) {
@@ -1388,7 +1396,7 @@ unsafe fn tray_add(hwnd: HWND) {
     let gp = with_app(|a| a.gp.clone());
     let icon = trayicon::make_icon(&gp, Icon::PartlyDay, trayicon::small_icon_size());
     nid.hIcon = if icon.is_null() { LoadIconW(NULL, IDI_APPLICATION as LPCWSTR) } else { icon };
-    let tip = w("天气小组件 · 截图（右键菜单）");
+    let tip = w(&format!("天气小组件 v{} · 截图（右键菜单）", update::VERSION));
     for (i, c) in tip.iter().enumerate() {
         if i < nid.szTip.len() {
             nid.szTip[i] = *c;
@@ -1704,8 +1712,12 @@ unsafe fn finish_drag(hwnd: HWND, release: bool) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        capture::WM_HOTKEY if wparam == capture::HOT_ID => {
-            capture::start(hwnd, with_app(|a| a.gp.clone()));
+        0x0117 => { // WM_INITMENUPOPUP, load history only when expanded
+            capture::submenu(wparam as HMENU);
+            0
+        }
+        capture::WM_HOTKEY if matches!(wparam, capture::HOT_ID | capture::LONG | capture::OCR) => {
+            capture::start(hwnd, with_app(|a| a.gp.clone()), wparam);
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
@@ -1847,7 +1859,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         }
         WM_TIMER => {
             match wparam {
-                capture::CAPTURE_TIMER => capture::start(hwnd, with_app(|a| a.gp.clone())),
+                capture::CAPTURE_TIMER => capture::start(hwnd, with_app(|a| a.gp.clone()), 0),
+                capture::JOB_TIMER => capture::poll(),
+                capture::TINY_TIMER => capture::tiny_idle(),
                 IDT_ANIM => tick_animation(hwnd),
                 IDT_DRAG if with_app(|a| a.dragging.is_some()) => {
                     if !primary_button_down() {
@@ -1890,6 +1904,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                         redraw();
                     }
                     self_check(hwnd, true);
+                    if !with_app(|a| a.smoke) {
+                        let idle = with_app(|a| a.dragging.is_none() && a.resolving.is_empty())
+                            && (DLG_EDIT.is_null() || IsWindow(DLG_EDIT) == 0) && IsWindowEnabled(hwnd) != 0;
+                        update::tick(hwnd, idle);
+                    }
+                }
+                IDT_UPDATE_READY => {
+                    KillTimer(hwnd, IDT_UPDATE_READY);
+                    if present_cached() {
+                        if let Some(hash) = UPDATE_FROM.take() {
+                            update::ready(hash);
+                        }
+                    }
                 }
                 IDT_ZFAST => apply_show_desktop_layer(hwnd, false),
                 IDT_FETCH => spawn_refresh_all(),
@@ -1944,6 +1971,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--after-update") {
+        let Some(hash) = update::receive() else { return; };
+        UPDATE_FROM.set(Some(hash));
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--tiny-ocr-worker") {
+        capture::tiny_worker();
+        return;
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -2015,7 +2050,7 @@ fn main() {
 
         let canvas = Canvas::new(&gp, wpx, hpx);
         dbg(&format!("canvas ok={} {}x{} scale={} dpi={}", canvas.is_some(), wpx, hpx, scale, dpi));
-        if smoke && canvas.is_none() {
+        if (smoke || UPDATE_FROM.with_borrow(Option::is_some)) && canvas.is_none() {
             std::process::exit(2);
         }
 
@@ -2106,6 +2141,12 @@ fn main() {
         resample_bg();
         relayout_top_bar(true);
         redraw();
+        if UPDATE_FROM.with_borrow(Option::is_some) {
+            with_app(|a| a.set_notice(format!("已更新到 v{}", update::VERSION)));
+            SetTimer(hwnd, IDT_UPDATE_READY, 500, NULL);
+        } else if args.iter().any(|a| a=="--rolled-back") {
+            update::rollback_notice();
+        }
         if smoke {
             SetTimer(hwnd, IDT_SMOKE, 10_000, std::ptr::null_mut());
         } else {
@@ -2123,6 +2164,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
         drop(APP.take());
+        update::finish();
     }
 }
 

@@ -377,6 +377,7 @@ extern "system" {
     pub fn GetWindowTextLengthW(hWnd: HWND) -> INT;
     pub fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
     pub fn GetDpiForWindow(hwnd: HWND) -> UINT;
+    pub fn IsWindowEnabled(hwnd: HWND) -> BOOL;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;

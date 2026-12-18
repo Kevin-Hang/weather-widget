@@ -206,8 +206,11 @@ fn hotkey_probe() {
     unsafe {
         for (i, (label, _, _)) in SHORTCUTS.iter().enumerate() {
             let mut cfg = Settings {
+                tiny: false,
                 key: i,
                 auto: false,
+                long: false,
+                ocr: false,
                 bound: false,
             };
             cfg.register(NULL);
@@ -218,4 +221,113 @@ fn hotkey_probe() {
             }
         }
     }
+}
+
+#[test]
+fn incremental_matches_full_render() {
+    let mut e = fixture();
+    e.model.tool = 9;
+    e.paint();
+    for pt in [Pt(500, 400), Pt(916, 532), Pt(100, 45), Pt(650, 125)] {
+        let old = e.model.cursor;
+        e.model.update(pt);
+        e.motion_damage(old, None, e.viewport);
+        e.paint();
+        let actual = e.frame.snapshot_argb();
+        e.paint();
+        assert!(actual == e.frame.snapshot_argb(), "picker {pt:?}");
+    }
+    e.model.tool = 0;
+    e.model.down(Pt(170, 125), 1.);
+    e.paint();
+    for pt in [Pt(440, 270), Pt(500, 480), Pt(105, 52)] {
+        let old = e.model.cursor;
+        let area = e.model.area;
+        e.model.update(pt);
+        e.motion_damage(old, area, e.viewport);
+        e.paint();
+        let actual = e.frame.snapshot_argb();
+        e.paint();
+        assert!(actual == e.frame.snapshot_argb(), "select {pt:?}");
+    }
+}
+#[test]
+fn toolbar_capabilities() {
+    let mut e = fixture();
+    draw(&mut e.model, 0, Pt(110, 64), Pt(840, 355));
+    let dir = std::path::PathBuf::from("target").join(format!("shot-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    jobs::mock_status(jobs::Capability::Ready(10000));
+    e.paint();
+    assert!(scroll::reason(&e).is_none());
+    assert!(io::save(&e.frame, &dir.join("available.png"), true));
+    e.model.area = Some(e.model.bounds);
+    jobs::mock_status(jobs::Capability::Off("缺少 OCR 语言包"));
+    e.paint();
+    assert!(scroll::reason(&e).is_some());
+    assert!(io::save(&e.frame, &dir.join("disabled.png"), true));
+    jobs::mock_status(jobs::Capability::Unknown);
+}
+#[test]
+fn rendered_document_incremental_assembly() {
+    let gp = Rc::new(Gp::load().unwrap());
+    let c = Canvas::new(&gp, 720, 1600).unwrap();
+    let font = gp.font(&["Microsoft YaHei UI", "Segoe UI"], 19., false);
+    let brush = gp.solid(0xff182434);
+    unsafe {
+        (gp.graphics_clear)(c.graphics, 0xffffffff);
+    }
+    let labels = [
+        "Local OCR and image tools",
+        "WeatherWidget · 键盘快捷键和颜色设置",
+        "信息摘要及天气预报",
+        "Capture a scrolling document and compare rows",
+        "Next steps",
+        "Automatic file naming and clipboard",
+    ];
+    for i in 0..40 {
+        let rect = crate::gdiplus::RectF {
+            X: 20.,
+            Y: (12 + i * 39) as f32,
+            Width: 675.,
+            Height: 32.,
+        };
+        let s = format!(
+            "{:02}   {}   {:.4}",
+            i,
+            labels[i % labels.len()],
+            (i as f32 + 0.4).sin()
+        );
+        gp.draw_text(c.graphics, &s, rect, &font, &brush, 0, 0);
+    }
+    crate::gdiplus::free_brush(&gp, brush);
+    let pixels = unsafe { std::slice::from_raw_parts(c.bits.cast::<u32>(), 720 * 1600) };
+    let view = |y: usize| &pixels[y * 720..(y + 600) * 720];
+    let mut strip = stitch::Strip::new(720, view(0).to_vec());
+    let mut y = 0;
+    for d in [70, 124, 240, 136, 280, 150] {
+        y += d;
+        assert_eq!(strip.push(view(y)), stitch::Step::Added(d));
+    }
+    assert!(strip.pixels == pixels);
+}
+#[test]
+#[ignore = "local performance probe"]
+fn picker_4k() {
+    let gp = Rc::new(Gp::load().unwrap());
+    let src = Canvas::new(&gp, 3840, 2160).unwrap();
+    let mut e = Editor::from_image(gp, src, Pt(0, 0)).unwrap();
+    e.model.tool = 9;
+    e.paint();
+    let mut times = vec![];
+    for i in 1..=90 {
+        let old = e.model.cursor;
+        let t = std::time::Instant::now();
+        e.model.cursor = Pt(200 + i * 32, 210 + i * 7);
+        e.motion_damage(old, None, e.viewport);
+        e.paint();
+        times.push(t.elapsed().as_micros());
+    }
+    times.sort();
+    println!("4K picker median {} us, p95 {} us", times[45], times[85]);
 }

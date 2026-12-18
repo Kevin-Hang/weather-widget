@@ -67,7 +67,7 @@ extern "system" {
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
-fn folder() -> PathBuf {
+pub(super) fn folder() -> PathBuf {
     let mut buf = [0u16; 260];
     let base = if unsafe { SHGetFolderPathW(NULL, 39, NULL, 0, buf.as_mut_ptr()) } == 0 {
         PathBuf::from(OsString::from_wide(
@@ -77,6 +77,26 @@ fn folder() -> PathBuf {
         PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")
     };
     base.join("WeatherWidget")
+}
+pub(super) fn open_file(owner: HWND, path: &Path) {
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+        && path.is_file()
+        && unsafe {
+            ShellExecuteW(
+                owner,
+                w("open").as_ptr(),
+                wide(path).as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOW,
+            )
+        } > 32
+    {
+        return;
+    }
+    alert(owner, "文件已移动或无法打开。");
 }
 pub(super) fn open_folder(owner: HWND) {
     let path = folder();
@@ -142,15 +162,16 @@ pub(super) fn dialog(owner: HWND) -> Result<Option<PathBuf>, &'static str> {
     }
     Ok(Some(path))
 }
-pub(super) fn auto(image: &Canvas) -> bool {
+pub(super) fn auto_path() -> Option<PathBuf> {
     let dir = folder();
-    if fs::create_dir_all(&dir).is_err() {
-        return false;
-    }
-    let path = dir.join(filename());
-    save(image, &path, false)
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(filename()))
 }
+#[cfg(test)]
 pub(super) fn save(image: &Canvas, path: &Path, overwrite: bool) -> bool {
+    write_png(image.bitmap, path, overwrite)
+}
+fn write_png(bitmap: HANDLE, path: &Path, overwrite: bool) -> bool {
     // Encode next to the destination. Never truncate an existing image on failure.
     let tmp = path.with_file_name(format!(".ww-{}-{}.tmp", std::process::id(), unsafe {
         GetTickCount()
@@ -158,7 +179,7 @@ pub(super) fn save(image: &Canvas, path: &Path, overwrite: bool) -> bool {
     if fs::File::create_new(&tmp).is_err() {
         return false;
     }
-    let ok = encode(image, &tmp)
+    let ok = encode(bitmap, &tmp)
         && if overwrite {
             fs::rename(&tmp, path).is_ok()
         } else {
@@ -174,7 +195,7 @@ pub(super) fn save(image: &Canvas, path: &Path, overwrite: bool) -> bool {
 extern "system" {
     fn MoveFileW(a: LPCWSTR, b: LPCWSTR) -> BOOL;
 }
-fn encode(image: &Canvas, path: &Path) -> bool {
+fn encode(bitmap: HANDLE, path: &Path) -> bool {
     type Save = unsafe extern "system" fn(HANDLE, LPCWSTR, *const u128, *const c_void) -> i32;
     let png = u128::from_le_bytes([
         6, 244, 124, 85, 4, 26, 211, 17, 154, 115, 0, 0, 248, 30, 243, 46,
@@ -189,7 +210,67 @@ fn encode(image: &Canvas, path: &Path) -> bool {
             return false;
         }
         let save: Save = std::mem::transmute(p);
-        save(image.bitmap, wide(path).as_ptr(), &png, std::ptr::null()) == 0
+        save(bitmap, wide(path).as_ptr(), &png, std::ptr::null()) == 0
+    }
+}
+// GDI+ is started by main and kept alive until all writers have joined.
+// Wrap worker-owned pixels in a bitmap on that same worker. No HWND, DC,
+// or UI-thread GDI+ object crosses the thread boundary.
+pub(super) struct Pixels {
+    width: i32,
+    height: i32,
+    data: Vec<u8>,
+}
+impl Pixels {
+    pub(super) fn new(c: &Canvas) -> Option<Self> {
+        let n = (c.w * c.h * 4) as usize;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).ok()?;
+        data.extend_from_slice(unsafe { std::slice::from_raw_parts(c.bits, n) });
+        Some(Self {
+            width: c.w,
+            height: c.h,
+            data,
+        })
+    }
+    pub(super) fn write(&mut self, path: &Path, overwrite: bool) -> bool {
+        unsafe {
+            let lib = GetModuleHandleW(w("gdiplus.dll").as_ptr());
+            if lib.is_null() {
+                return false;
+            }
+            let make = GetProcAddress(lib, c"GdipCreateBitmapFromScan0".as_ptr().cast());
+            let dispose = GetProcAddress(lib, c"GdipDisposeImage".as_ptr().cast());
+            if make.is_null() || dispose.is_null() {
+                return false;
+            }
+            let make: crate::gdiplus::FCreateBitmapFromScan0 = std::mem::transmute(make);
+            let dispose: crate::gdiplus::FDisposeImage = std::mem::transmute(dispose);
+            let mut bitmap = NULL;
+            if make(
+                self.width,
+                self.height,
+                self.width * 4,
+                crate::gdiplus::PIXEL_FORMAT_32BPP_ARGB,
+                self.data.as_mut_ptr(),
+                &mut bitmap,
+            ) != 0
+                || bitmap.is_null()
+            {
+                return false;
+            }
+            let ok = write_png(bitmap, path, overwrite);
+            dispose(bitmap);
+            ok
+        }
+    }
+}
+pub(super) fn copy_text(owner: HWND, text: &str) -> bool {
+    let s = w(text);
+    unsafe {
+        clipboard(owner, 13, s.len() * 2, |p| {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), p.cast(), s.len())
+        })
     }
 }
 pub(super) fn copy(owner: HWND, image: &Canvas) -> bool {

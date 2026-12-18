@@ -92,9 +92,7 @@ unsafe fn command(h: HWND, id: usize) {
         }
         2 => match io::dialog(h) {
             Ok(Some(path)) => {
-                if !io::save(&image, &path, true) {
-                    alert(h, "保存失败，请更换目录。");
-                }
+                jobs::save(h, &image, Some(path));
             }
             Err(err) => alert(h, err),
             _ => {}
