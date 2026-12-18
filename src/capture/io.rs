@@ -171,11 +171,17 @@ pub(super) fn auto_path() -> Option<PathBuf> {
 pub(super) fn save(image: &Canvas, path: &Path, overwrite: bool) -> bool {
     write_png(image.bitmap, path, overwrite)
 }
+fn png_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Parallel encoders can start in the same Windows clock tick.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tick = unsafe { GetTickCount() };
+    path.with_file_name(format!(".ww-{}-{tick}-{sequence}.tmp", std::process::id()))
+}
 fn write_png(bitmap: HANDLE, path: &Path, overwrite: bool) -> bool {
     // Encode next to the destination. Never truncate an existing image on failure.
-    let tmp = path.with_file_name(format!(".ww-{}-{}.tmp", std::process::id(), unsafe {
-        GetTickCount()
-    }));
+    let tmp = png_temp_path(path);
     if fs::File::create_new(&tmp).is_err() {
         return false;
     }
@@ -339,6 +345,22 @@ unsafe fn write_dib(image: &Canvas, out: *mut u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_png_paths_are_unique() {
+        let paths = std::thread::scope(|scope| {
+            let batch = || {
+                (0..128).map(|_| png_temp_path(Path::new("shots/image.png"))).collect::<Vec<_>>()
+            };
+            let other = scope.spawn(batch);
+            let mut paths = batch();
+            paths.extend(other.join().unwrap());
+            paths
+        });
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), 256);
+        assert!(paths.iter().all(|p| p.parent() == Some(Path::new("shots"))));
+    }
+
     #[test]
     fn clipboard_rows_and_dialog_layout() {
         assert_eq!(std::mem::size_of::<FileDialog>(), 152);
